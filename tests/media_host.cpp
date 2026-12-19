@@ -264,6 +264,21 @@ int main(void) {
     CHECK(iris_media_close(IrisMediaDecoder, id) == 0);
     f.width = 64;
     CHECK(iris_media_open(IrisMediaDecoder, &id) == 0 && io(id, IocSFmt, &f, sizeof f) != 0 && iris_media_close(IrisMediaDecoder, id) == 0);
-    printf("media: decoder device: formats, buffers, queueing, source change, pictures, drain and resume, failure, close; NV12 and P010: ok\n");
+    /* AV1 format enumeration, S_FMT/G_FMT, and VP9 display-delay control. */
+    CHECK(iris_media_open(IrisMediaDecoder, &id) == 0);
+    uint32_t av1Sizes[11] = {0, 0x31305641};
+    CHECK(io(id, IocEnumFramesizes, av1Sizes, sizeof av1Sizes) == 0 && av1Sizes[3] == 96 && av1Sizes[4] == 8192);
+    f.width = 1920; f.height = 1080; f.pixelformat = 0x31305641;
+    CHECK(io(id, IocSFmt, &f, sizeof f) == 0);
+    V4l2Format gf = {}; gf.type = Output;
+    CHECK(io(id, IocGFmt, &gf, sizeof gf) == 0 && gf.pixelformat == 0x31305641);
+    CHECK(iris_media_close(IrisMediaDecoder, id) == 0);
+    CHECK(iris_media_open(IrisMediaDecoder, &id) == 0);
+    f.pixelformat = 0x30395056;
+    CHECK(io(id, IocSFmt, &f, sizeof f) == 0);
+    uint32_t vp9Delay[2] = {0x00990b8e, 1};
+    CHECK(io(id, IocSCtrl, vp9Delay, sizeof vp9Delay) == 0);
+    CHECK(iris_media_close(IrisMediaDecoder, id) == 0);
+    printf("media: decoder device: formats, buffers, queueing, source change, pictures, drain and resume, failure, close; NV12, P010, AV1, VP9 delay: ok\n");
     return 0;
 }
