@@ -405,9 +405,11 @@ int getControl(Media *m, uint32_t *control) {   /* struct v4l2_control: id, valu
     return 0;
 }
 /* V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE with a delay of 0: the pictures in decode order, each as soon as it is decoded
- * (H.264 and HEVC, before the input streams). Any other delay is the firmware's own: display order. */
+ * (before the input streams). Any other delay is the firmware's own: display order. */
 int setControl(Media *m, uint32_t *control) {   /* struct v4l2_control: id, value */
-    if (!m->opened || m->inputOn || (m->codec != QcomIrisCodecH264 && m->codec != QcomIrisCodecHevc && m->codec != QcomIrisCodecVp9)) return Einval;
+    if (!m->opened || m->inputOn ||
+        (m->codec != QcomIrisCodecH264 && m->codec != QcomIrisCodecHevc &&
+         m->codec != QcomIrisCodecVp9 && m->codec != QcomIrisCodecAv1)) return Einval;
     if (control[0] == CidDisplayDelayEnable) m->delayEnabled = control[1] != 0;
     else if (control[0] == CidDisplayDelay) m->delay = control[1];
     else return Einval;

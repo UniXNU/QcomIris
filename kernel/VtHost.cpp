@@ -710,6 +710,7 @@ bool parameterSets(Session *s, const ImageDescription &d) {
     if (find(d.extensions, d.extensionsSize, cc("vpcC"), ext)) {
         if (ext.size < 12 || ext.body[0] != 1) return false;
         s->nalLength = 0;   // raw VP9 frame or superframe passthrough (no Annex-B start codes)
+        s->parameterSetsSize = 0;
         s->tenBit = ((ext.body[6] >> 4) & 0x0f) == 10;
         return true;
     }
@@ -2699,6 +2700,34 @@ int64_t presentationUs(const Atom &sbuf) {
     return value / timescale * 1000000 + value % timescale * 1000000 / timescale;
 }
 
+// Return true if an AV1 low-overhead OBU sample already carries an OBU_SEQUENCE_HEADER (type 1).
+bool av1HasSequenceHeader(const uint8_t *p, uint32_t size) {
+    uint32_t off = 0;
+    for (unsigned n = 0; n < 8 && off < size; ++n) {
+        const uint8_t hdr = p[off++];
+        if (hdr & 0x80u) return false;   // obu_forbidden_bit must be 0
+        const uint8_t obuType = (hdr >> 3) & 0x0fu;
+        const bool hasExt = (hdr & 0x04u) != 0;
+        const bool hasSize = (hdr & 0x02u) != 0;
+        if (hasExt) {
+            if (off >= size) return false;
+            ++off;
+        }
+        if (obuType == 1u) return true;   // OBU_SEQUENCE_HEADER
+        if (!hasSize) return false;
+        uint64_t obuSize = 0;
+        bool done = false;
+        for (unsigned k = 0; k < 5 && off < size; ++k) {
+            const uint8_t b = p[off++];
+            obuSize |= uint64_t(b & 0x7fu) << (7u * k);
+            if ((b & 0x80u) == 0) { done = true; break; }
+        }
+        if (!done || obuSize > uint64_t(size - off)) return false;
+        off += uint32_t(obuSize);
+    }
+    return false;
+}
+
 // Whether a sample is a sync sample: its first VCL NAL unit an HEVC IRAP picture (types 16-23) or an H.264 IDR one (5).
 bool syncSample(const Session *s, const uint8_t *p, const uint8_t *end) {
     if (s->nalLength == 0) {
@@ -2809,8 +2838,12 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     uint32_t at = 0;
     const uint8_t start[4] = {0, 0, 0, 1};
     if (!s->parametersSent) {
-        memcpy(bytes, s->parameterSets, s->parameterSetsSize);
-        at = s->parameterSetsSize;
+        const bool skipDupSeq = s->codec == cc("av01") && s->parameterSetsSize &&
+                                av1HasSequenceHeader(sdat.body, sdat.size);
+        if (s->parameterSetsSize && !skipDupSeq) {
+            memcpy(bytes, s->parameterSets, s->parameterSetsSize);
+            at = s->parameterSetsSize;
+        }
         s->parametersSent = true;
     }
     const uint32_t prefix = at;
