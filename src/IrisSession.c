@@ -183,6 +183,7 @@ static int apply_setter(struct qcom_iris_session *s, enum qcom_iris_cap id)
     case SetStage: {
         uint32_t mode = 2;
         if (!s->encoder && res_is_less_than(s->src_width, s->src_height, 1280, 720)) mode = 1;
+        s->caps[id].value = mode;
         return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, mode);
     }
     case SetPipe: return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, cap_value(s, QcomIrisCapPipe));
@@ -762,6 +763,8 @@ static int subscribe_change_param(struct qcom_iris_session *s, bool input)
         case HFI_PROP_PROFILE: v[0] = p->profile; break;
         case HFI_PROP_LEVEL: v[0] = p->level; break;
         case HFI_PROP_TIER: v[0] = p->tier; break;
+        case HFI_PROP_AV1_FILM_GRAIN_PRESENT: v[0] = p->film_grain; break;
+        case HFI_PROP_AV1_SUPER_BLOCK_ENABLED: v[0] = p->super_block; break;
         default: continue;
         }
         r = property(s, list[i], raw, size == 8 ? HFI_PAYLOAD_64_PACKED : HFI_PAYLOAD_U32, v, size);
@@ -818,11 +821,11 @@ static void streamoff(struct qcom_iris_session *s, bool input)
 int qcom_iris_session_open(struct qcom_iris_session *s)
 {
     if (s->state != QcomIrisDeinit) return -EINVAL_;
+    if (s->encoder && s->codec != QcomIrisCodecH264 && s->codec != QcomIrisCodecHevc) return -EINVAL_;
     s->ipsc_properties_set = s->opsc_properties_set = false;
     int r = send_packet(s, 0, HFI_CMD_OPEN, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED, HFI_PORT_NONE, HFI_PAYLOAD_U32,
                         &s->session_id, 4);
     if (r) return r;
-    if (s->encoder && s->codec != QcomIrisCodecH264 && s->codec != QcomIrisCodecHevc) return -EINVAL_;
     uint32_t codec;
     switch (s->codec) {
     case QcomIrisCodecHevc: codec = s->encoder ? HFI_CODEC_ENCODE_HEVC : HFI_CODEC_DECODE_HEVC; break;

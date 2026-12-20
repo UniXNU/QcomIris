@@ -272,6 +272,10 @@ int main(void) {
     CHECK(io(id, IocSFmt, &f, sizeof f) == 0);
     V4l2Format gf = {}; gf.type = Output;
     CHECK(io(id, IocGFmt, &gf, sizeof gf) == 0 && gf.pixelformat == 0x31305641);
+    uint32_t av1Delay[2] = {0x00990b8e, 1};
+    CHECK(io(id, IocSCtrl, av1Delay, sizeof av1Delay) == 0);
+    av1Delay[0] = 0x00990b8d; av1Delay[1] = 0;
+    CHECK(io(id, IocSCtrl, av1Delay, sizeof av1Delay) == 0);
     CHECK(iris_media_close(IrisMediaDecoder, id) == 0);
     CHECK(iris_media_open(IrisMediaDecoder, &id) == 0);
     f.pixelformat = 0x30395056;

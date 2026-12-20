@@ -295,6 +295,18 @@ static void regressions(void)
         const unsigned out_before = count;
         assert(!qcom_iris_decoder_start_output(&s, 1920, 1088));
         assert(find(out_before, HFI_PROP_UBWC_STRIDE_SCANLINE, HFI_PORT_RAW) >= 0);
+        const int fg_idx = find(out_before, HFI_PROP_AV1_FILM_GRAIN_PRESENT, HFI_PORT_RAW);
+        const int sb_idx = find(out_before, HFI_PROP_AV1_SUPER_BLOCK_ENABLED, HFI_PORT_RAW);
+        assert(fg_idx >= 0 && sent[fg_idx].payload0 == 1);
+        assert(sb_idx >= 0 && sent[sb_idx].payload0 == 1);
+        /* Unsupported encoder codec rejected before issuing HFI_CMD_OPEN. */
+        {
+            static struct qcom_iris_session es;
+            uint32_t eh = 0, ep = 0;
+            const unsigned enc_before = count;
+            qcom_iris_session_init(&es, &ops, &eh, &ep, 6, true, QcomIrisCodecAv1, 4);
+            assert(qcom_iris_session_open(&es) < 0 && count == enc_before);
+        }
         /* PSC_LAST with zero data_size while streaming must not set f.error. */
         buffer_done(&s, HFI_BUFFER_RAW, HFI_PORT_RAW, 0, 0x62000000, 0, HFI_BUF_FW_FLAG_PSC_LAST, 0, 0);
         assert(output_count == 1 && !outputs[0].error);
