@@ -310,6 +310,21 @@ static void regressions(void)
         /* PSC_LAST with zero data_size while streaming must not set f.error. */
         buffer_done(&s, HFI_BUFFER_RAW, HFI_PORT_RAW, 0, 0x62000000, 0, HFI_BUF_FW_FLAG_PSC_LAST, 0, 0);
         assert(output_count == 1 && !outputs[0].error);
+        /* HFI_GEN2_PICTURE_NOSHOW (hidden reference frame) must set f.noshow, not f.error or f.keyframe,
+         * whether data_size is zero or non-zero; real corruption still sets f.error. */
+        output_count = 0;
+        buffer_done(&s, HFI_BUFFER_RAW, HFI_PORT_RAW, 1, 0x62001000, 4096, 0, HFI_GEN2_PICTURE_NOSHOW | HFI_GEN2_PICTURE_I, 100);
+        assert(output_count == 1 && outputs[0].noshow && !outputs[0].error && !outputs[0].keyframe);
+        buffer_done(&s, HFI_BUFFER_RAW, HFI_PORT_RAW, 2, 0x62002000, 0, 0, HFI_GEN2_PICTURE_NOSHOW, 100);
+        assert(output_count == 2 && outputs[1].noshow && !outputs[1].error && !outputs[1].keyframe);
+        begin(&s);
+        const uint32_t ns_pic = HFI_GEN2_PICTURE_NOSHOW;
+        add(HFI_INFO_DATA_CORRUPT, HFI_PORT_RAW, 0, HFI_PAYLOAD_NONE, NULL, 0);
+        add(HFI_PROP_PICTURE_TYPE, HFI_PORT_RAW, 0, HFI_PAYLOAD_U32, &ns_pic, 4);
+        struct qcom_iris_hfi_buffer cb = {.type = HFI_BUFFER_RAW, .index = 3, .base_address = 0x62003000, .data_size = 4096, .timestamp = 100};
+        add(HFI_CMD_BUFFER, HFI_PORT_RAW, 0, HFI_PAYLOAD_STRUCTURE, &cb, sizeof cb);
+        finish(&s);
+        assert(output_count == 3 && outputs[2].noshow && outputs[2].error);
         /* DRC DPB release on start_output. */
         s.state = QcomIrisInputStreaming;
         s.sub_state = QcomIrisSubDrc | QcomIrisSubDrcLast | QcomIrisSubInputPause | QcomIrisSubOutputPause;

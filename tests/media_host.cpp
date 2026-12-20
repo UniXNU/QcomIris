@@ -205,7 +205,14 @@ static void stream(uint32_t depth, uint32_t fourcc, uint32_t rowBytes) {
     type = Capture;
     CHECK(io(id, IocStreamon, &type, 4) == 0 && asked.startOut == 1 && asked.queuedOut == 2);
 
-    /* a picture, then a drain whose last buffer ends it */
+    /* a picture, then a noshow reference buffer (must surface with bytesused=0 and no error flag), then a drain whose last buffer ends it */
+    struct qcom_iris_frame noshow = {};
+    noshow.index = 0; noshow.data_size = info.output_size; noshow.timestamp = 42; noshow.noshow = true;
+    seenCount = 0;
+    ops->output_done(ops->context, session, &noshow);
+    pump();
+    CHECK(seenCount == 1 && seen[0].kind == 1 && seen[0].buffer.type == Capture && seen[0].buffer.index == 0 &&
+          seen[0].buffer.sec == 42 && seen[0].buffer.plane.bytesused == 0 && (seen[0].buffer.flags & (0x40 | 0x8)) == 0);
     struct qcom_iris_frame out = {};
     out.index = 0; out.data_size = info.output_size; out.timestamp = 42; out.keyframe = true;
     seenCount = 0;
