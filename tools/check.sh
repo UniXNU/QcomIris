@@ -36,3 +36,24 @@ done
 clang++ -std=gnu++20 -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I"$root/tests/kernel-stub" -I"$root/include" \
     -I"$root/kernel" -I"$root/shim" -I"$iris" "$root/kernel/IrisMedia.cpp" "$root/tests/media_host.cpp" -o "$out/media_host"
 "$out/media_host"
+# Heap-allocated session/ring tables mode (QCOM_IRIS_HEAP_TABLES) on the decoder device.
+clang++ -std=gnu++20 -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -DQCOM_IRIS_HEAP_TABLES=1 \
+    -I"$root/tests/kernel-stub" -I"$root/include" -I"$root/kernel" -I"$root/shim" -I"$iris" \
+    "$root/kernel/IrisMedia.cpp" "$root/tests/media_host.cpp" -o "$out/media_host_heap"
+"$out/media_host_heap"
+# Encoder + heap-tables session and full-stack VtHost + IrisMedia + IrisSession + IrisBuffers ASan+UBSan suite.
+clang $flags -DQCOM_IRIS_ENABLE_ENCODER=1 -I"$root/src" "$root/src/IrisSession.c" "$root/src/IrisHfi.c" "$root/src/IrisBuffers.c" \
+    "$iris/iris_vpu_buffer.c" "$root/tests/session_host.c" -o "$out/session_host_enc"
+"$out/session_host_enc"
+vt_cflags="$flags -DQCOM_IRIS_ENABLE_ENCODER=1 -DQCOM_IRIS_HEAP_TABLES=1 -I$root/src"
+vt_cxxflags="-std=gnu++20 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -fsanitize=address,undefined -DQCOM_IRIS_ENABLE_ENCODER=1 -DQCOM_IRIS_HEAP_TABLES=1 -I$root/tests/vt-stub -I$root/include -I$root/kernel -I$root/shim -I$iris"
+clang $vt_cflags -c "$iris/iris_vpu_buffer.c" -o "$out/vt_vpu_buf.o"
+clang $vt_cflags -c "$root/src/IrisBuffers.c" -o "$out/vt_buffers.o"
+clang $vt_cflags -c "$root/src/IrisHfi.c" -o "$out/vt_hfi.o"
+clang $vt_cflags -c "$root/src/IrisSession.c" -o "$out/vt_session.o"
+clang++ $vt_cxxflags -c "$root/kernel/IrisMedia.cpp" -o "$out/vt_media.o"
+clang++ $vt_cxxflags -c "$root/kernel/VtHost.cpp" -o "$out/vt_host.o"
+clang++ $vt_cxxflags -c "$root/tests/vthost_host.cpp" -o "$out/vt_test.o"
+clang++ -fsanitize=address,undefined -pthread "$out/vt_vpu_buf.o" "$out/vt_buffers.o" "$out/vt_hfi.o" "$out/vt_session.o" \
+    "$out/vt_media.o" "$out/vt_host.o" "$out/vt_test.o" -o "$out/vthost_host"
+"$out/vthost_host"

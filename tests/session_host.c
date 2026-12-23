@@ -205,6 +205,13 @@ static void encoder(void)
     const unsigned dyn = count;
     assert(!qcom_iris_session_set_cap(&s, QcomIrisCapBitrate, 6000000) && count == dyn + 1 && sent[dyn].payload0 == 6000000);
     assert(!qcom_iris_encoder_request_sync_frame(&s) && sent[count - 1].type == HFI_PROP_REQUEST_SYNC_FRAME);
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    /* Encoder STOP on HFI_PORT_RAW pauses INPUT, not OUTPUT; ARP release-done on HFI_PORT_NONE destroys ARP buffer. */
+    assert(!qcom_iris_session_stop(&s, true) && (s.sub_state & QcomIrisSubInputPause) && !(s.sub_state & QcomIrisSubOutputPause));
+    const unsigned rel_before_arp = released;
+    buffer_done(&s, HFI_BUFFER_ARP, HFI_PORT_NONE, 0, sent[arp].buffer.base_address, 0, HFI_BUF_FW_FLAG_RELEASE_DONE, 0, 0);
+    assert(released == rel_before_arp + 1);
+#endif
     assert(!qcom_iris_session_close(&s) && released == allocated);
     printf("session: encoder open, format, capabilities, input and output start, dynamic bitrate, close: ok\n");
 }
@@ -313,9 +320,9 @@ static void regressions(void)
         /* HFI_GEN2_PICTURE_NOSHOW (hidden reference frame) must set f.noshow, not f.error or f.keyframe,
          * whether data_size is zero or non-zero; real corruption still sets f.error. */
         output_count = 0;
-        buffer_done(&s, HFI_BUFFER_RAW, HFI_PORT_RAW, 1, 0x62001000, 4096, 0, HFI_GEN2_PICTURE_NOSHOW | HFI_GEN2_PICTURE_I, 100);
+        buffer_done(&s, HFI_BUFFER_RAW, HFI_PORT_RAW, 1, 0x62001000, 4096, 0, 100, HFI_GEN2_PICTURE_NOSHOW | HFI_GEN2_PICTURE_I);
         assert(output_count == 1 && outputs[0].noshow && !outputs[0].error && !outputs[0].keyframe);
-        buffer_done(&s, HFI_BUFFER_RAW, HFI_PORT_RAW, 2, 0x62002000, 0, 0, HFI_GEN2_PICTURE_NOSHOW, 100);
+        buffer_done(&s, HFI_BUFFER_RAW, HFI_PORT_RAW, 2, 0x62002000, 0, 0, 100, HFI_GEN2_PICTURE_NOSHOW);
         assert(output_count == 2 && outputs[1].noshow && !outputs[1].error && !outputs[1].keyframe);
         begin(&s);
         const uint32_t ns_pic = HFI_GEN2_PICTURE_NOSHOW;

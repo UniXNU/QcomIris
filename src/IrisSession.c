@@ -1101,9 +1101,15 @@ static void handle_buffer(struct qcom_iris_session *s, const struct qcom_iris_hf
     const struct qcom_iris_hfi_buffer *b = &copy;
     const uint32_t type = driver_buffer_type(s, b->type);
     if (!type) return;
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    if ((p->port == HFI_PORT_NONE && b->type != HFI_BUFFER_PERSIST && b->type != HFI_BUFFER_ARP) ||
+        (p->port != HFI_PORT_BITSTREAM && p->port != HFI_PORT_RAW && b->type != HFI_BUFFER_PERSIST && b->type != HFI_BUFFER_ARP))
+        return;
+#else
     if ((p->port == HFI_PORT_NONE && b->type != HFI_BUFFER_PERSIST) ||
         (p->port != HFI_PORT_BITSTREAM && p->port != HFI_PORT_RAW && b->type != HFI_BUFFER_PERSIST))
         return;
+#endif
     struct qcom_iris_frame f = {0};
     f.index = b->index;
     f.device_addr = b->base_address;
@@ -1242,8 +1248,13 @@ static void handle_command(struct qcom_iris_session *s, const struct qcom_iris_h
         break;
     case HFI_CMD_STOP:
         /* iris_hfi_gen2_handle_session_stop: the raw port pauses the CAPTURE side, the bitstream port the OUTPUT side */
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+        if (p->port == port_of(s, false)) change_sub_state(s, 0, QcomIrisSubOutputPause);
+        else if (p->port == port_of(s, true)) change_sub_state(s, 0, QcomIrisSubInputPause);
+#else
         if (p->port == HFI_PORT_RAW) change_sub_state(s, 0, QcomIrisSubOutputPause);
         else if (p->port == HFI_PORT_BITSTREAM) change_sub_state(s, 0, QcomIrisSubInputPause);
+#endif
         s->responded = true;
         if (s->ops->signal) s->ops->signal(s->ops->context, s);
         break;
