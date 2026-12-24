@@ -239,6 +239,8 @@ struct FwSession {
     bool sawFilmGrainOpsc = false, sawSuperBlockOpsc = false;
     uint32_t sawTierVal = 99;
     uint32_t sawBitrate = 0, sawGop = 0, sawFrameRate = 0, sawProfile = 99;
+    uint32_t sawMaxBFrames = 99;
+    uint32_t sawSignalColorInfo = 0, signalColorInfoCount = 0;
     uint32_t sawStrideScanline = 0;
     uint32_t syncFrameRequests = 0;
     uint32_t width = 0, height = 0;
@@ -579,6 +581,18 @@ static void fwHandleCmd(const void *message, uint32_t size) {
         case HFI_PROP_PROFILE:
             fw.sawProfile = p->payload[0];
             break;
+        case HFI_PROP_MAX_B_FRAMES:
+            fw.sawMaxBFrames = p->payload[0];
+            break;
+        case HFI_PROP_SIGNAL_COLOR_INFO:
+            if (fw.encoder) {
+                CHECK(p->port == HFI_PORT_RAW);
+                CHECK(p->payload_info == HFI_PAYLOAD_32_PACKED);
+                CHECK(!fw.inputStarted);
+            }
+            fw.sawSignalColorInfo = p->payload[0];
+            fw.signalColorInfoCount++;
+            break;
         case HFI_PROP_REQUEST_SYNC_FRAME:
             fw.syncFrameRequests++;
             fw.nextFrameKey = true;
@@ -594,6 +608,10 @@ static void fwHandleCmd(const void *message, uint32_t size) {
             fwProcessPending(s, fw);
             break;
         case HFI_CMD_STOP: {
+            if ((!fw.encoder && p->port == HFI_PORT_BITSTREAM) || (fw.encoder && p->port == HFI_PORT_RAW))
+                fw.inputStarted = false;
+            else if ((!fw.encoder && p->port == HFI_PORT_RAW) || (fw.encoder && p->port == HFI_PORT_BITSTREAM))
+                fw.outputStarted = false;
             uint8_t msg[128];
             struct qcom_iris_hfi_writer w;
             qcom_iris_hfi_begin(&w, msg, sizeof msg, s->session_id, 1);
@@ -688,6 +706,7 @@ struct GuestHarness {
     uint32_t poolFormat = 875704438; /* '420v' */
     uint32_t poolWidth = 1920, poolHeight = 1080;
     uint32_t dbufCount = 0, demtCount = 0, demtDropCount = 0, efdsCount = 0, eemtCount = 0, epbaCount = 0;
+    std::vector<uint8_t> lastEpbaRaw;
     std::vector<uint8_t> lastEfdsRecord;
     std::vector<uint8_t> assembledEemtSbuf;
     std::vector<uint8_t> lastEemtSbuf;
@@ -698,6 +717,7 @@ struct GuestHarness {
         std::lock_guard<std::mutex> lk(mu);
         received.clear();
         dbufCount = demtCount = demtDropCount = efdsCount = eemtCount = epbaCount = eemtChunks = 0;
+        lastEpbaRaw.clear();
         lastEfdsRecord.clear();
         assembledEemtSbuf.clear();
         lastEemtSbuf.clear();
@@ -718,7 +738,10 @@ struct GuestHarness {
 
         {
             std::lock_guard<std::mutex> lk(self->mu);
-            if (h.type == cc("Epba")) self->epbaCount++;
+            if (h.type == cc("Epba")) {
+                self->epbaCount++;
+                self->lastEpbaRaw.assign(bytes, bytes + size);
+            }
             if (h.type == cc("Dbuf") && (h.flags & FlagHostRequest)) {
                 self->dbufCount++;
                 uint32_t sid = self->nextPoolSurfaceId++;
@@ -916,10 +939,19 @@ static void testDirectIrisEncoder() {
 
     memset(&f, 0, sizeof f);
     f.type = 10; f.width = 1080; f.height = 1920; f.pixelformat = 0x3231564e; f.num_planes = 1;
+    f.quantization = 1; /* V4L2_QUANTIZATION_FULL_RANGE */
     CHECK(iris_media_ioctl(IrisMediaEncoder, sid, 5, &f, sizeof f, sizeof f) == 0);
-    CHECK(f.width == 1152 && f.height == 1920 && f.planes[0].bytesperline == 1152);
+    CHECK(f.width == 1152 && f.height == 1920 && f.planes[0].bytesperline == 1152 && f.quantization == 1);
     const uint32_t inSize = f.planes[0].sizeimage;
     CHECK(inSize == (((1152u * 1920u * 3u / 2u) + 4095u) & ~4095u));
+    /* G_FMT echoes quantization on both OUTPUT and CAPTURE */
+    {
+        auto gf = f;
+        memset(&gf, 0, sizeof gf); gf.type = 10;
+        CHECK(iris_media_ioctl(IrisMediaEncoder, sid, 4, &gf, sizeof gf, sizeof gf) == 0 && gf.quantization == 1);
+        memset(&gf, 0, sizeof gf); gf.type = 9;
+        CHECK(iris_media_ioctl(IrisMediaEncoder, sid, 4, &gf, sizeof gf, sizeof gf) == 0 && gf.quantization == 1);
+    }
 
     /* Controls: bitrate, GOP, QP, profile, level, prepend SPS/PPS, frame rate */
     uint32_t ctrl[2] = {0x009909cf, 10000000};
@@ -964,6 +996,19 @@ static void testDirectIrisEncoder() {
 
     uint32_t t = 10; CHECK(iris_media_ioctl(IrisMediaEncoder, sid, 18, &t, 4, 0) == 0);
     t = 9; CHECK(iris_media_ioctl(IrisMediaEncoder, sid, 18, &t, 4, 0) == 0);
+    {
+        /* Verify HFI_PROP_SIGNAL_COLOR_INFO carried full-range = 1 (0x36000003). */
+        uint32_t colorInfo = 0;
+        for (int tries = 0; tries < 200; ++tries) {
+            IOLockLock(&gDeviceLock);
+            if (gFwSessions.size() == 1 && gFwSessions.begin()->second.signalColorInfoCount >= 1)
+                colorInfo = gFwSessions.begin()->second.sawSignalColorInfo;
+            IOLockUnlock(&gDeviceLock);
+            if (colorInfo) break;
+            IOSleep(5);
+        }
+        CHECK(colorInfo == 0x36000003u);
+    }
 
     /* Dynamic bitrate + force keyframe while streaming */
     ctrl[0] = 0x009909cf; ctrl[1] = 6000000;
@@ -1247,11 +1292,28 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         GuestMsg rep = g.waitReply(cc("eset"), req);
         int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
     };
+    auto sendEsetBool = [&](const char *k, bool v) {
+        Plist pk, pv;
+        const int nk = pk.string(k), nv = pv.boolean(v);
+        uint8_t buf[384];
+        const uint64_t req = g.nextReq++;
+        Writer wr(buf, sizeof buf);
+        wr.header(cc("eset"), FlagRequest, uuid, req);
+        wr.plist(cc(",key"), pk, nk);
+        wr.plist(cc(",val"), pv, nv);
+        CHECK(vt_host_message(g.host, buf, wr.size(), nullptr, 0) == 0);
+        GuestMsg rep = g.waitReply(cc("eset"), req);
+        int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
+    };
     const bool isHevc = (codec == cc("hvc1"));
     sendEsetInt("AverageBitRate", isHevc ? 12000000 : 8000000);
     sendEsetInt("MaxKeyFrameInterval", 60);
     sendEsetInt("ExpectedFrameRate", 60);
-    sendEsetStr("ProfileLevel", isHevc ? "HEVC_Main_AutoLevel" : "H264_High_AutoLevel");
+    /* Request AllowFrameReordering=true (and integer 1): must still force B-frames=0 to preserve invalid-DTS contract. */
+    sendEsetBool("AllowFrameReordering", true);
+    sendEsetInt("AllowFrameReordering", 1);
+    /* Request HEVC_Main10_AutoLevel on HEVC: must clamp to HEVC_Main (0) while encoder input is 8-bit NV12. */
+    sendEsetStr("ProfileLevel", isHevc ? "HEVC_Main10_AutoLevel" : "H264_High_AutoLevel");
 
     /* esta */
     {
@@ -1266,12 +1328,25 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         GuestMsg rep = g.waitReply(cc("esta"), req);
         int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
         CHECK(g.epbaCount == 1);
+        /* Verify Epba advertises BOTH '420v' (875704438) and '420f' (875704422) pixel formats. */
+        const uint8_t fmt420v[9] = {0x13, 0, 0, 0, 0, '4', '2', '0', 'v'};
+        const uint8_t fmt420f[9] = {0x13, 0, 0, 0, 0, '4', '2', '0', 'f'};
+        CHECK(containsBytes(g.lastEpbaRaw, fmt420v, sizeof fmt420v));
+        CHECK(containsBytes(g.lastEpbaRaw, fmt420f, sizeof fmt420f));
     }
 
-    /* Check firmware got aligned stride/scanline + bitrate/GOP/fps/profile */
+    /* Check firmware got aligned stride/scanline + bitrate/GOP/fps/clamped-profile/B-frames=0/default limited color range */
     const uint32_t expectStride = (w + 127u) & ~127u;
     const uint32_t expectScanline = (h + 31u) & ~31u;
     {
+        for (int tries = 0; tries < 200; ++tries) {
+            bool ready = false;
+            IOLockLock(&gDeviceLock);
+            if (gFwSessions.size() == 1 && gFwSessions.begin()->second.outputStarted) ready = true;
+            IOLockUnlock(&gDeviceLock);
+            if (ready) break;
+            IOSleep(5);
+        }
         IOLockLock(&gDeviceLock);
         CHECK(gFwSessions.size() == 1);
         const FwSession &fw = gFwSessions.begin()->second;
@@ -1281,17 +1356,20 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         CHECK(fw.sawGop == 60u);
         CHECK(fw.sawFrameRate == (60u << 16));
         CHECK(fw.sawProfile == (isHevc ? 0u : 4u));
+        CHECK(fw.sawMaxBFrames == 0u);
+        CHECK(fw.sawSignalColorInfo == 0x34000003u);   /* limited range ('420v') default */
         IOLockUnlock(&gDeviceLock);
     }
 
-    /* Create NV12 source surface with known luma (0x33) and chroma (0xCC) pattern; requirePort=true tests XPC holder path too! */
-    FakeSurface *srcSurf = createSurface(500, 875704438, w, h, !isHevc);
+    /* Create initial NV12 source surface: '420v' for H.264, '420f' (Camera full-range!) for HEVC Frame 1; requirePort=true tests XPC holder path too! */
+    const uint32_t firstFmt = isHevc ? cc("420f") : cc("420v");
+    FakeSurface *srcSurf = createSurface(500, firstFmt, w, h, !isHevc);
     for (uint32_t y = 0; y < h; ++y)
         memset(srcSurf->mem + srcSurf->plane0Off + y * srcSurf->stride, 0x33, w);
     for (uint32_t y = 0; y < h / 2; ++y)
         memset(srcSurf->mem + srcSurf->plane1Off + y * srcSurf->stride, 0xCC, w);
 
-    auto sendEfrm = [&](int64_t fid, uint32_t surfId, bool forceKey) {
+    auto sendEfrmExpect = [&](int64_t fid, uint32_t surfId, bool forceKey, int32_t expectErr) {
         std::vector<uint8_t> msg(48, 0);
         const uint64_t req = g.nextReq++;
         put32(msg.data(), 48); put32(msg.data() + 4, cc("vtpv"));
@@ -1317,19 +1395,33 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         }
         CHECK(vt_host_message(g.host, msg.data(), uint32_t(msg.size()), &surfId, 1) == 0);
         GuestMsg rep = g.waitReply(cc("efrm"), req);
-        int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
+        int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == expectErr);
+    };
+    auto sendEfrm = [&](int64_t fid, uint32_t surfId, bool forceKey) {
+        sendEfrmExpect(fid, surfId, forceKey, 0);
     };
 
     /* Frame 1: IDR */
+    uint32_t colorCountBeforeF1 = 0;
+    {
+        IOLockLock(&gDeviceLock);
+        colorCountBeforeF1 = gFwSessions.begin()->second.signalColorInfoCount;
+        IOLockUnlock(&gDeviceLock);
+    }
     sendEfrm(1, 500, false);
     g.waitCondition([&] { return g.eemtCount >= 1; });
     CHECK(g.lastEemtErr == 0 && g.efdsCount == 1);
 
-    /* Verify firmware received NV12 with exact aligned stride/scanline chroma offset + CAPTURE DMA cache invalidation! */
+    /* Verify firmware received NV12 with exact aligned stride/scanline chroma offset, matching color range, + CAPTURE DMA cache invalidation! */
+    uint32_t colorCountAfterF1 = 0;
     {
         IOLockLock(&gDeviceLock);
         const FwSession &fw = gFwSessions.begin()->second;
         const uint32_t yBytes = expectStride * expectScanline;
+        CHECK(fw.sawSignalColorInfo == (isHevc ? 0x36000003u : 0x34000003u));
+        colorCountAfterF1 = fw.signalColorInfoCount;
+        if (isHevc) CHECK(colorCountAfterF1 == colorCountBeforeF1 + 1);
+        else CHECK(colorCountAfterF1 == colorCountBeforeF1);
         CHECK(fw.lastInputData.size() >= yBytes + expectStride * (expectScanline / 2));
         CHECK(fw.lastInputData[0] == 0x33 && fw.lastInputData[w - 1] == 0x33);
         CHECK(fw.lastInputData[yBytes] == 0xCC && fw.lastInputData[yBytes + w - 1] == 0xCC);
@@ -1347,23 +1439,85 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         CHECK(containsBytes(g.lastEemtSbuf, kH264Idr, sizeof kH264Idr));
         CHECK(!containsBytes(g.lastEemtSbuf, reinterpret_cast<const uint8_t *>("NotSync"), 7));
     } else {
-        /* hvcC header: version=1, general_ptl[0..11] = {0x01, 0x60,0,0,0, 0x80,0,0,0,0,0, 0x78}! */
-        const uint8_t hvccHead[13] = {1, 0x01, 0x60, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78};
+        /* hvcC header: version=1, general_ptl[0..11] = {0x01, 0x60,0,0,0, 0x80,0,0,0,0,0, 0x78}, ..., chroma=0xfd, luma8=0xf8, chroma8=0xf8! */
+        const uint8_t hvccHead[19] = {1, 0x01, 0x60, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78,
+                                      0xf0, 0x00, 0xfc, 0xfd, 0xf8, 0xf8};
         CHECK(containsBytes(g.lastEfdsRecord, hvccHead, sizeof hvccHead));
         CHECK(containsBytes(g.lastEemtSbuf, kHevcIdr, sizeof kHevcIdr));
         CHECK(!containsBytes(g.lastEemtSbuf, reinterpret_cast<const uint8_t *>("NotSync"), 7));
     }
+    /* Verify Eemt sample timing info (stia) leaves DTS (bytes 48..71) invalid (all zero) to match B-frames=0. */
+    {
+        Atom sbuf, stia;
+        CHECK(find(g.lastEemtSbuf.data(), uint32_t(g.lastEemtSbuf.size()), cc("sbuf"), sbuf));
+        CHECK(find(sbuf.body, sbuf.size, cc("stia"), stia) && stia.size == 72);
+        for (uint32_t k = 48; k < 72; ++k) CHECK(stia.body[k] == 0);
+    }
 
-    /* Frame 2: P-frame -> Efds NOT re-sent, NotSync present */
+    /* Frame 2: P-frame with same pixel format -> Efds NOT re-sent, NotSync present, zero redundant color-range reconfig */
     sendEfrm(2, 500, false);
     g.waitCondition([&] { return g.eemtCount >= 2; });
     CHECK(g.lastEemtErr == 0 && g.efdsCount == 1);
     CHECK(containsBytes(g.lastEemtSbuf, reinterpret_cast<const uint8_t *>("NotSync"), 7));
+    {
+        IOLockLock(&gDeviceLock);
+        CHECK(gFwSessions.begin()->second.signalColorInfoCount == colorCountAfterF1);
+        IOLockUnlock(&gDeviceLock);
+    }
+
+    /* Unexpected 10-bit 'x420' surface must be rejected cleanly (-12902), released (refCount==0), and never fed to VPU! */
+    {
+        createSurface(501, cc("x420"), w, h, false);
+        uint32_t encodedBefore = 0;
+        IOLockLock(&gDeviceLock);
+        encodedBefore = gFwSessions.begin()->second.encodedFrames;
+        IOLockUnlock(&gDeviceLock);
+        sendEfrmExpect(99, 501, false, -12902);
+        {
+            std::lock_guard<std::mutex> lk(gSurfMu);
+            CHECK(gSurfaces[501].refCount == 0);
+        }
+        IOLockLock(&gDeviceLock);
+        CHECK(gFwSessions.begin()->second.encodedFrames == encodedBefore);
+        IOLockUnlock(&gDeviceLock);
+    }
+
+    /* Alternate range ('420f' <-> '420v') must reconfigure HFI_PROP_SIGNAL_COLOR_INFO cleanly! */
+    {
+        const uint32_t altFmt = isHevc ? cc("420v") : cc("420f");
+        const uint32_t altColor = isHevc ? 0x34000003u : 0x36000003u;
+        const uint32_t origColor = isHevc ? 0x36000003u : 0x34000003u;
+        FakeSurface *altSurf = createSurface(502, altFmt, w, h, false);
+        for (uint32_t y = 0; y < h; ++y)
+            memset(altSurf->mem + altSurf->plane0Off + y * altSurf->stride, 0x44, w);
+        for (uint32_t y = 0; y < h / 2; ++y)
+            memset(altSurf->mem + altSurf->plane1Off + y * altSurf->stride, 0xBB, w);
+        const uint32_t eemtBefore = g.eemtCount;
+        sendEfrm(3, 502, false);
+        g.waitCondition([&] { return g.eemtCount >= eemtBefore + 1; });
+        CHECK(g.lastEemtErr == 0);
+        IOLockLock(&gDeviceLock);
+        const FwSession &fw = gFwSessions.begin()->second;
+        const uint32_t yBytes = expectStride * expectScanline;
+        CHECK(fw.sawSignalColorInfo == altColor);
+        CHECK(fw.lastInputData[0] == 0x44 && fw.lastInputData[w - 1] == 0x44);
+        CHECK(fw.lastInputData[yBytes] == 0xBB && fw.lastInputData[yBytes + w - 1] == 0xBB);
+        IOLockUnlock(&gDeviceLock);
+
+        /* Switching back to original range must restore HFI_PROP_SIGNAL_COLOR_INFO! */
+        sendEfrm(4, 500, false);
+        g.waitCondition([&] { return g.eemtCount >= eemtBefore + 2; });
+        CHECK(g.lastEemtErr == 0);
+        IOLockLock(&gDeviceLock);
+        CHECK(gFwSessions.begin()->second.sawSignalColorInfo == origColor);
+        IOLockUnlock(&gDeviceLock);
+    }
 
     if (!isHevc) {
-        /* Frame 3: ForceKeyFrame -> HFI_PROP_REQUEST_SYNC_FRAME + keyframe Eemt (no NotSync) */
-        sendEfrm(3, 500, true);
-        g.waitCondition([&] { return g.eemtCount >= 3; });
+        /* Frame 5: ForceKeyFrame -> HFI_PROP_REQUEST_SYNC_FRAME + keyframe Eemt (no NotSync) */
+        const uint32_t eemtBase = g.eemtCount;
+        sendEfrm(5, 500, true);
+        g.waitCondition([&] { return g.eemtCount >= eemtBase + 1; });
         CHECK(!containsBytes(g.lastEemtSbuf, reinterpret_cast<const uint8_t *>("NotSync"), 7));
         {
             IOLockLock(&gDeviceLock);
@@ -1371,10 +1525,10 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
             gFwSessions.begin()->second.largeNextBitstream = true;
             IOLockUnlock(&gDeviceLock);
         }
-        /* Frame 4: Large 24 KiB bitstream -> multi-chunk Eemt (> 16 KiB) */
+        /* Frame 6: Large 24 KiB bitstream -> multi-chunk Eemt (> 16 KiB) */
         const uint32_t chunksBefore = g.eemtChunks;
-        sendEfrm(4, 500, false);
-        g.waitCondition([&] { return g.eemtCount >= 4; });
+        sendEfrm(6, 500, false);
+        g.waitCondition([&] { return g.eemtCount >= eemtBase + 2; });
         CHECK(g.eemtChunks - chunksBefore >= 2 && g.lastEemtSbuf.size() > 24000);
 
         /* Surface cache LRU eviction test: > 50 unique surface IDs must trigger SurfaceRelease! */
@@ -1383,7 +1537,7 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
             const uint32_t sid = 600 + i;
             createSurface(sid, 875704438, w, h, false);
             sendEfrm(10 + i, sid, false);
-            g.waitCondition([&] { return g.eemtCount >= 5 + i; });
+            g.waitCondition([&] { return g.eemtCount >= eemtBase + 3 + i; });
         }
         CHECK(gSurfaceReleases.load() > relBefore);
     }
