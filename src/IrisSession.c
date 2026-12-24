@@ -585,6 +585,12 @@ static uint32_t color_info(const struct qcom_iris_session *s)
         primaries = s->color_primaries; transfer = s->transfer; matrix = s->matrix;
         full = s->full_range;
     }
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    if (s->color_range_set) {
+        signal = 1;
+        full = s->full_range ? 1u : 0u;
+    }
+#endif
     return (matrix & 0xff) | ((transfer << 8) & 0xff00) | ((primaries << 16) & 0xff0000) | ((described << 24) & 0x1000000) |
            ((full << 25) & 0x2000000) | ((UNSPECIFIED_COLOR_FORMAT << 26) & 0x1c000000) | ((signal << 29) & 0x20000000);
 }
@@ -981,6 +987,15 @@ int qcom_iris_encoder_set_format(struct qcom_iris_session *s, uint32_t w, uint32
     if (frame_rate) s->frame_rate = frame_rate;
     return 0;
 }
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+int qcom_iris_encoder_set_color_range(struct qcom_iris_session *s, bool full_range)
+{
+    if (!s->encoder || input_streaming(s)) return -EINVAL_;
+    s->color_range_set = true;
+    s->full_range = full_range ? 1u : 0u;
+    return 0;
+}
+#endif
 
 /* iris_venc_streamon_input */
 int qcom_iris_encoder_start_input(struct qcom_iris_session *s)
