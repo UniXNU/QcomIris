@@ -141,6 +141,7 @@ struct qcom_iris_session {
     struct qcom_iris_internal internal[QcomIrisInternalMax];
     struct {uint32_t picture_type; bool data_corrupt, overflow, no_output;} frame_info;
     bool responded;                  /* a waited-for response arrived */
+    uint8_t vpu_gen;                 /* defaults to VPU3 */
     uint32_t last_error;
     uint8_t packet[4096];            /* the session's command buffer (inst_hfi_gen2->packet) */
 };
@@ -148,6 +149,8 @@ struct qcom_iris_session {
 /* iris_vdec_inst_init / iris_venc_inst_init and iris_session_init_caps. num_vpp_pipe: 4 on SM8550. */
 void qcom_iris_session_init(struct qcom_iris_session *, const struct qcom_iris_session_ops *, uint32_t *header_id, uint32_t *packet_id,
                             uint32_t session_id, bool encoder, enum qcom_iris_codec codec, uint32_t num_vpp_pipe);
+/* Optional VPU generation override (default 3; pass 2 for Iris 2 / VPU2 HFI Gen2 firmware). */
+void qcom_iris_session_set_vpu_gen(struct qcom_iris_session *, uint32_t vpu_gen);
 /* iris_hfi_gen2_session_open: OPEN, the codec and (decoder) no default header. */
 int qcom_iris_session_open(struct qcom_iris_session *);
 /* iris_hfi_gen2_session_close, waiting for the firmware's answer; then every internal buffer is released. */

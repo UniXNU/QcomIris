@@ -205,6 +205,26 @@ int main(void)
     mode = Silent;
     assert(qcom_iris_core_init(&core) == -ETIMEDOUT && core.state == QcomIrisCoreError);
     qcom_iris_core_deinit(&core);
-    printf("core: init, runtime suspend and resume, dispatch, watchdog recovery, refused and silent init: ok\n");
+
+    /* VPU2 (vpu_gen = 2): core power-off skips VPU3's WRAPPER_CORE_CLOCK_CONFIG clear. */
+    mode = Answer;
+    trace[0] = 0;
+    memset(regs, 0, sizeof regs);
+    regs[0xc0014 / 4] = 3;
+    qcom_iris_core_setup(&core, &ops, &vpu, &queues, sfr, 0x26400000, 4);
+    qcom_iris_core_set_vpu_gen(&core, 0);
+    assert(core.vpu_gen == 3);
+    qcom_iris_core_set_vpu_gen(&core, 2);
+    assert(core.vpu_gen == 2 && !qcom_iris_core_init(&core) && !regs[0xc0014 / 4]);
+    qcom_iris_core_set_vpu_gen(&core, 3);
+    assert(core.vpu_gen == 2);
+    qcom_iris_session_init(&session, &session_ops, &core.header_id, &core.packet_id, 1, false, QcomIrisCodecHevc, 4);
+    assert(session.vpu_gen == 3 && !qcom_iris_core_add_session(&core, &session) && session.vpu_gen == 2);
+    qcom_iris_core_remove_session(&core, &session);
+    regs[0xb0080 / 4] = 2;
+    regs[0xb0088 / 4] = 5;
+    qcom_iris_core_deinit(&core);
+    assert(core.state == QcomIrisCoreDeinit && !core.powered && regs[0xb0088 / 4] == 5);
+    printf("core: init, runtime suspend and resume, dispatch, watchdog recovery, refused and silent init, vpu2: ok\n");
     return 0;
 }

@@ -20,8 +20,14 @@ void qcom_iris_core_setup(struct qcom_iris_core *c, const struct qcom_iris_core_
     c->sfr = sfr;
     c->sfr_device_addr = sfr_device_addr;
     c->num_vpp_pipe = num_vpp_pipe;
+    c->vpu_gen = 3;
     c->state = QcomIrisCoreDeinit;
     c->next_session_id = 1;
+}
+
+void qcom_iris_core_set_vpu_gen(struct qcom_iris_core *c, unsigned vpu_gen)
+{
+    if (c->state == QcomIrisCoreDeinit && (vpu_gen == 2 || vpu_gen == 3)) c->vpu_gen = vpu_gen;
 }
 
 /* iris_vpu_power_on: the clock rate is fixed by the platform (one level, never lowered) */
@@ -35,6 +41,7 @@ static int power_on(struct qcom_iris_core *c)
         c->ops->power_off_controller(c->ops->context);
         return ret;
     }
+    if (c->vpu_gen == 2) qcom_iris_vpu2_unhalt(&c->vpu);
     qcom_iris_vpu_preset(&c->vpu);
     c->intr_status = 0;
     c->powered = true;
@@ -42,11 +49,11 @@ static int power_on(struct qcom_iris_core *c)
     return 0;
 }
 
-/* iris_vpu_power_off with the vpu3 register halves */
+/* Only VPU3 needs the per-pipe idle and NoC reset sequence before clock gating. */
 static void power_off(struct qcom_iris_core *c)
 {
     if (!c->powered) return;
-    qcom_iris_vpu3_power_off_hardware(&c->vpu, c->num_vpp_pipe);
+    if (c->vpu_gen != 2) qcom_iris_vpu3_power_off_hardware(&c->vpu, c->num_vpp_pipe);
     c->ops->power_off_hardware(c->ops->context);
     qcom_iris_vpu_power_off_controller(&c->vpu);
     c->ops->power_off_controller(c->ops->context);
@@ -226,7 +233,11 @@ uint32_t qcom_iris_core_session_id(struct qcom_iris_core *c)
 int qcom_iris_core_add_session(struct qcom_iris_core *c, struct qcom_iris_session *s)
 {
     for (unsigned i = 0; i < QcomIrisMaxSessions; ++i)
-        if (!c->sessions[i]) {c->sessions[i] = s; return 0;}
+        if (!c->sessions[i]) {
+            if (c->vpu_gen == 2) qcom_iris_session_set_vpu_gen(s, 2);
+            c->sessions[i] = s;
+            return 0;
+        }
     return -EBUSY;   /* iris_check_session_supported: max_session_count */
 }
 
