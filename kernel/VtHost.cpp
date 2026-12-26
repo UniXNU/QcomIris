@@ -1518,6 +1518,8 @@ bool evictNow(Session *s) {
 void workerMain(void *argument, wait_result_t) {
     Session *s = static_cast<Session *>(argument);
     bool idle = false;
+    uint64_t idleTicks;
+    nanoseconds_to_absolutetime(uint64_t(IdleCloseMs) * 1000000, &idleTicks);
     for (;;) {
         IOLockLock(s->lock);
         for (;;) {
@@ -1527,16 +1529,23 @@ void workerMain(void *argument, wait_result_t) {
             if (s->stopping || evictNow(s) || s->eventHead != s->eventTail) break;
             // The lock screen's player reads each clip to its end with a new session and lets the old one go only much later
             // (its -dec): each held its device session, some 300 MB of the host's memory and one of the reference decoder's eight, until
-            // the host ran out (and the reference decoder refused the ninth). A session with every frame handed over after a dfin, or given
-            // none for IdleCloseMs, let its device session go. Only the first now: the player opens the next clip's session ahead,
-            // gives it its first frame (the clip's one sync sample) and nothing more for seconds -- closed then, it had nothing to
-            // start again from (11-04). Sessions left open are makeRoom's.
-            if (sessionQuiet(s) && s->finished && !s->pendingFrames) {
+            // the host ran out (and the reference decoder refused the ninth). A session with every frame handed over after a dfin,
+            // and no frame given for IdleCloseMs, lets its device session go. The player sends a dfin after every frame: closing
+            // at once let the device session go and made the next frame resume it and replay every frame since its sync sample
+            // again, up to MaxReplay where the replay was dropped (12-25). The player also opens the next clip's session ahead:
+            // a frame given, then nothing for seconds -- its replay keeps the sync sample, so it starts again from that (11-04).
+            // Sessions left open are makeRoom's.
+            const bool quiet = sessionQuiet(s) && s->finished && !s->pendingFrames;
+            // Let a device session go only when the frames since its last sync sample are still kept (replayable): let go
+            // without them, the next non-sync frame is handed over dropped, and the player invalidates its decoder (12-25).
+            if (quiet && s->replayable && mach_absolute_time() - s->lastInputAt >= idleTicks) {
                 idle = true;
                 break;
             }
             AbsoluteTime deadline;
             clock_interval_to_deadline(IdleCloseMs, kMillisecondScale, &deadline);
+            if (quiet && s->replayable && s->lastInputAt + idleTicks < deadline)
+                deadline = s->lastInputAt + idleTicks;
             if (!s->decodeOrder && sessionQuiet(s) && s->pendingFrames && s->captureStreaming && !s->idleDrained) {
                 uint64_t idleFor;
                 nanoseconds_to_absolutetime(uint64_t(IdleDrainMs) * 1000000, &idleFor);
@@ -1580,9 +1589,22 @@ void workerMain(void *argument, wait_result_t) {
             s->finishWanted = s->draining = false;
             IOLockUnlock(s->lock);
             if (finish) replyStatus(s->client, h, 0);
+            if (idle) IOLog("vt %u idle close (replay %u)\n", s->v4l2, s->replayCount);
             if (evicted) logEnd(s, "let go");
             closeDevice(s);
             IOLockLock(s->lock);
+            if (s->finishWanted) {
+                // A dfin that came in while the device session was closing (the handler reads workerRunning under this
+                // lock): the worker never reaches answerFinish() again, so answer it here.
+                Header f;
+                f.type = cc("dfin");
+                memcpy(f.uuid, s->uuid, 16);
+                f.request = s->finishRequest;
+                s->finishWanted = s->draining = false;
+                IOLockUnlock(s->lock);
+                replyStatus(s->client, f, 0);
+                IOLockLock(s->lock);
+            }
             break;
         }
         if (s->stopping) break;
@@ -3146,6 +3168,9 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
         return -12911;
     }
     s->outputStreaming = true;
+    // A fresh device session can only start at a sync sample: after VideoToolbox invalidated its old decoder, the
+    // player makes a new one in the middle of the stream, and a mid-GOP first frame decodes to nothing (12-25).
+    s->resync = true;
     s->stopping = false;
     s->workerRunning = true;
     if (kernel_thread_start(workerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return refuse(-12904); }
@@ -3297,6 +3322,8 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     // A session let go with every frame since its last sync sample kept starts again at any frame, from those.
     if (s->resync) {
         if (!sync && !(s->idleClosed && s->replayable && s->replayCount)) {
+            IOLog("vt %u resync drop %lld (sync %d, idleClosed %d replayable %d replay %u)\n",
+                  s->v4l2, frame, sync, s->idleClosed, s->replayable, s->replayCount);
             handOverDropped(s, frame, false);
             vt_host_frames_in = vt_host_frames_in + 1;
             return 0;
@@ -3322,6 +3349,8 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
             IOLog("vt %u again at %lld (%u replayed)\n", s->v4l2, frame,
                   sync ? 0 : s->replayCount);
         }
+        IOLog("vt %u resync pass %lld (sync %d, idleClosed %d replay %u)\n",
+              s->v4l2, frame, sync, s->idleClosed, s->replayCount);
         s->resync = false;
     }
     if (!s->outputStreaming) return -12902;
@@ -3711,14 +3740,19 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         break;
     }
     case cc("dfin"):
-        if (s && s->workerRunning) {
+        if (s) {
             IOLockLock(s->lock);
-            s->finishWanted = true;
-            s->finishRequest = h.request;
-            clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
-            s->pendingAtDeadline = s->pendingFrames;
-            IOLockUnlock(s->lock);
-            IOLockWakeup(s->lock, &s->events, false);
+            if (s->workerRunning) {
+                s->finishWanted = true;
+                s->finishRequest = h.request;
+                clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
+                s->pendingAtDeadline = s->pendingFrames;
+                IOLockUnlock(s->lock);
+                IOLockWakeup(s->lock, &s->events, false);
+            } else {
+                IOLockUnlock(s->lock);
+                replyStatus(c, h, 0);
+            }
         } else {
             replyStatus(c, h, 0);
         }
