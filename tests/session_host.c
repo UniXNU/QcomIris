@@ -127,6 +127,7 @@ static void decoder(void)
     /* output start: input internal buffers released and made anew, RESUME with SETTINGS_CHANGE, the output subscription, START raw */
     const unsigned out_before = count;
     assert(!qcom_iris_decoder_start_output(&s, 1920, 1088) && s.state == QcomIrisStreaming && !s.sub_state);
+    assert(find(out_before, HFI_PROP_OPB_ENABLE, HFI_PORT_RAW) >= 0);
     const int stride = find(out_before, HFI_PROP_LINEAR_STRIDE_SCANLINE, HFI_PORT_RAW);
     assert(stride >= 0 && sent[stride].payload0 == (1920u << 16 | 1088));
     const int released_bin = find(out_before, HFI_CMD_BUFFER, HFI_PORT_BITSTREAM);
@@ -363,7 +364,49 @@ static void regressions(void)
         assert(released_dpb);
         assert(!qcom_iris_session_close(&s) && released == allocated);
     }
-    printf("session: regressions (VP9 align, HEVC tier, AV1 partial/UBWC, PSC_LAST, DRC DPB): ok\n");
+    /* Iris 2 uses an empty RESUME and omits the VPU3 OPB and COMV properties. */
+    {
+        static struct qcom_iris_session s;
+        uint32_t h = 0, p = 0;
+        count = 0; allocated = 0; released = 0; changed = false;
+        qcom_iris_session_init(&s, &ops, &h, &p, 7, false, QcomIrisCodecHevc, 4);
+        assert(s.vpu_gen == 3);
+        qcom_iris_session_set_vpu_gen(&s, 2);
+        assert(!qcom_iris_session_open(&s));
+        assert(!qcom_iris_decoder_set_format(&s, 3840, 2160));
+        const unsigned in_before = count;
+        assert(!qcom_iris_decoder_start_input(&s));
+        assert(find(in_before, HFI_PROP_COMV_BUFFER_COUNT, HFI_PORT_BITSTREAM) < 0);
+        begin(&s);
+        const uint32_t res = (3840u << 16) | 2160u, crop[2] = {0, 0}, depth = (10u << 16) | 10u,
+                       frames = HFI_BITMASK_FRAME_MBS_ONLY_FLAG, min = 8;
+        add(HFI_PROP_BITSTREAM_RESOLUTION, HFI_PORT_BITSTREAM, 0, HFI_PAYLOAD_U32, &res, 4);
+        add(HFI_PROP_CROP_OFFSETS, HFI_PORT_BITSTREAM, 0, HFI_PAYLOAD_64_PACKED, crop, 8);
+        add(HFI_PROP_LUMA_CHROMA_BIT_DEPTH, HFI_PORT_BITSTREAM, 0, HFI_PAYLOAD_U32, &depth, 4);
+        add(HFI_PROP_CODED_FRAMES, HFI_PORT_BITSTREAM, 0, HFI_PAYLOAD_U32, &frames, 4);
+        add(HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, HFI_PORT_BITSTREAM, 0, HFI_PAYLOAD_U32, &min, 4);
+        add(HFI_CMD_SETTINGS_CHANGE, HFI_PORT_BITSTREAM, HFI_FW_FLAGS_SUCCESS, HFI_PAYLOAD_NONE, NULL, 0);
+        finish(&s);
+        assert(changed && info.supported && info.bit_depth == depth);
+        const unsigned out_before = count;
+        assert(!qcom_iris_decoder_start_output(&s, info.output_width, info.output_height));
+        const int color = find(out_before, HFI_PROP_COLOR_FORMAT, HFI_PORT_RAW);
+        assert(color >= 0 && sent[color].payload0 == HFI_COLOR_FMT_P010);
+        assert(find(out_before, HFI_PROP_OPB_ENABLE, HFI_PORT_RAW) < 0);
+        assert(find(out_before, HFI_PROP_COMV_BUFFER_COUNT, HFI_PORT_BITSTREAM) < 0);
+        const int res_idx = find(out_before, HFI_CMD_RESUME, HFI_PORT_BITSTREAM);
+        assert(res_idx >= 0 && sent[res_idx].payload_info == HFI_PAYLOAD_NONE && sent[res_idx].size == 32);
+        assert(!qcom_iris_decoder_drain(&s));
+        deliver(&s, HFI_CMD_DRAIN, HFI_PORT_BITSTREAM, HFI_FW_FLAGS_SUCCESS, NULL, 0);
+        buffer_done(&s, HFI_BUFFER_RAW, HFI_PORT_RAW, 0, 0x60000000, 0, HFI_BUF_FW_FLAG_LAST, 0, 0);
+        const unsigned drain = count;
+        assert(!qcom_iris_decoder_resume(&s));
+        assert(count >= drain + 2 && sent[drain].port == HFI_PORT_BITSTREAM && sent[drain + 1].port == HFI_PORT_RAW);
+        for (unsigned i = drain; i < drain + 2; ++i)
+            assert(sent[i].type == HFI_CMD_RESUME && sent[i].payload_info == HFI_PAYLOAD_NONE && sent[i].size == 32);
+        assert(!qcom_iris_session_close(&s) && released == allocated);
+    }
+    printf("session: regressions (VP9 align, HEVC tier, AV1 partial/UBWC, PSC_LAST, DRC DPB, VPU2): ok\n");
 }
 
 int main(void)
