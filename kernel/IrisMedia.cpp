@@ -96,7 +96,7 @@ struct Media {
     uint32_t inCount, outCount;
     Slot in[MaxInputs], out[MaxCaptures];
 #ifdef QCOM_IRIS_ENABLE_ENCODER
-    bool encoder, fmtInSet;
+    bool encoder, fmtInSet, encTenBit;   // encTenBit: the raw input is P010
     uint32_t encStride, encScanline, outSize, frameRate;
     uint8_t encQuantization;
 #endif
@@ -371,6 +371,7 @@ void encUpdateSizes(Media *m) {
         .dst_width = alignUp(m->width, align), .dst_height = alignUp(m->height, align),
         .crop_width = m->width, .crop_height = m->height,
         .num_vpp_pipe = m->iris.num_vpp_pipe,
+        .ten_bit = m->encTenBit,
         .bitrate_mode = uint32_t(m->iris.caps[QcomIrisCapBitrateMode].value),
         .frame_rc = uint32_t(m->iris.caps[QcomIrisCapFrameRcEnable].value),
     };
@@ -410,9 +411,12 @@ int encSetFormat(Media *m, V4l2Format *f) {
     }
     if (f->type == TypeOutputMplane) {
         if (m->inputOn) return Ebusy;
-        if (f->pixelformat != FourccNv12) return Einval;
-        const uint32_t minStride = alignUp(f->width, 128);
-        const uint32_t stride = f->planes[0].bytesperline > minStride ? alignUp(f->planes[0].bytesperline, 128) : minStride;
+        const bool tenBit = f->pixelformat == FourccP010;
+        if (f->pixelformat != FourccNv12 && !tenBit) return Einval;
+        const uint32_t sample = tenBit ? 2 : 1, minStride = alignUp(f->width, 128);   // encStride counts samples
+        const uint32_t stride = f->planes[0].bytesperline / sample > minStride ? alignUp(f->planes[0].bytesperline / sample, 128) : minStride;
+        if (m->opened ? tenBit != m->encTenBit && qcom_iris_encoder_set_ten_bit(&m->iris, tenBit) : tenBit) return Einval;
+        m->encTenBit = tenBit;
         const uint32_t scanline = alignUp(f->height, 32);
         const uint8_t quant = (f->quantization == QuantizationFullRange || f->quantization == QuantizationLimRange)
                               ? f->quantization : uint8_t(QuantizationDefault);
@@ -433,13 +437,13 @@ int encSetFormat(Media *m, V4l2Format *f) {
             }
             encUpdateSizes(m);
         } else {
-            m->inSize = alignUp(stride * scanline + stride * (scanline / 2), 4096);
+            m->inSize = alignUp((stride * scanline + stride * (scanline / 2)) * sample, 4096);
         }
         f->width = m->encStride;
         f->height = m->encScanline;
         f->num_planes = 1;
         f->quantization = m->encQuantization;
-        f->planes[0].bytesperline = m->encStride;
+        f->planes[0].bytesperline = m->encStride * sample;
         f->planes[0].sizeimage = m->inSize;
         return 0;
     }
@@ -454,9 +458,9 @@ int encGetFormat(Media *m, V4l2Format *f) {
         if (!m->fmtInSet && !m->codecSet) return Einval;
         f->width = m->encStride;
         f->height = m->encScanline;
-        f->pixelformat = FourccNv12;
+        f->pixelformat = m->encTenBit ? FourccP010 : FourccNv12;
         f->quantization = m->encQuantization;
-        f->planes[0].bytesperline = m->encStride;
+        f->planes[0].bytesperline = m->encStride * (m->encTenBit ? 2 : 1);
         f->planes[0].sizeimage = m->inSize;
         return 0;
     }
@@ -607,7 +611,7 @@ int encSetParm(Media *m, uint32_t *parm) {   /* struct v4l2_streamparm: type, ca
 }
 int encEnumFramesizes(uint32_t *sizes) {
     if (sizes[0]) return Einval;
-    if (sizes[1] != FourccH264 && sizes[1] != FourccHevc && sizes[1] != FourccNv12) return Einval;
+    if (sizes[1] != FourccH264 && sizes[1] != FourccHevc && sizes[1] != FourccNv12 && sizes[1] != FourccP010) return Einval;
     sizes[2] = FrmsizeStepwise;
     sizes[3] = MinWidth; sizes[4] = MaxWidth; sizes[5] = 2;
     sizes[6] = MinHeight; sizes[7] = MaxHeight; sizes[8] = 2;

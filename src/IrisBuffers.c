@@ -152,10 +152,31 @@ int iris_get_buffer_size(struct iris_inst *inst, enum iris_buffer_type buffer_ty
         }
     }
     switch (buffer_type) {
-    case BUF_INPUT: return (int)iris_yuv_buffer_size_nv12(inst);
+    case BUF_INPUT:
+        return (int)(inst->fmt_src->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010 ? iris_yuv_buffer_size_p010(inst)
+                                                                               : iris_yuv_buffer_size_nv12(inst));
     case BUF_OUTPUT: return (int)iris_enc_bitstream_buffer_size(inst);
     default: return 0;
     }
+}
+
+/* The encoder's sizes that grow with 10-bit input. The pinned calculator's encoder entry points assume 8 bits; these terms are those of
+ * hfi_buffer_iris3.h that take is_ten_bit (HFI_BUFFER_LINE_ENC and HFI_BUFFER_DPB_ENC). */
+static u32 enc_line_bit_depth_terms(u32 width, u32 height, u32 pipes, bool ten_bit)
+{
+    const u32 data = (ten_bit ? 10 : 8) * width + 1024;
+    return ALIGN(data, 256) + ALIGN(data >> 1, 256) * 2 +                                              /* SIZE_LINEBUFF_DATA */
+           ALIGN((ten_bit + 1) * 2 * height + 256, 256u << (pipes - 1)) +                              /* SIZE_LEFT_LINEBUFF_RECON_PIX */
+           ALIGN(256 + 64 * (height / (8 * (ten_bit ? 4 : 8))), 256) * pipes +                         /* .._METADATA_RECON_Y */
+           ALIGN(256 + 64 * (height / (4 * (ten_bit ? 4 : 8))), 256) * pipes +                         /* .._METADATA_RECON_UV */
+           ALIGN((ten_bit ? 3 : 2) * width, 256);                                                      /* SIZE_LINEBUFF_RECON_PIX */
+}
+static u32 enc_reference_picture(u32 width, u32 height, bool ten_bit)
+{
+    const u32 meta = ALIGN(ALIGN(DIV_ROUND_UP(width, ten_bit ? 48 : 32), 64) * ALIGN(DIV_ROUND_UP(height, ten_bit ? 4 : 8), 16), 4096);
+    if (!ten_bit) return (ALIGN(height, 32) + ALIGN(height >> 1, 32)) * ALIGN(width, 128) + 2 * meta;
+    const u32 stride = ALIGN(4 * (DIV_ROUND_UP(width, 192) * 192 / 3), 128);
+    return ALIGN(ALIGN(height, 32) * stride, 4096) + ALIGN(ALIGN((height + 1) >> 1, 32) * stride, 4096) + 2 * meta;
 }
 
 struct view {
@@ -183,7 +204,7 @@ static void view(struct view *v, const struct qcom_iris_buffer_query *q)
     v->dst.fmt.pix_mp.width = q->dst_width;
     v->dst.fmt.pix_mp.height = q->dst_height;
     if (q->encoder) {
-        v->src.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+        v->src.fmt.pix_mp.pixelformat = q->ten_bit ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12;
         v->dst.fmt.pix_mp.pixelformat = v->inst.codec;
     } else {
         v->src.fmt.pix_mp.pixelformat = v->inst.codec;
@@ -219,6 +240,14 @@ uint32_t qcom_iris_buffer_size(const struct qcom_iris_buffer_query *q, enum qcom
      * the start command with HFI_ERROR_INSUFFICIENT_RESOURCES (run118). Every other decoder size of the pinned formulas is at
      * least what that firmware's own driver gives it. */
     if (!q->encoder && q->codec == QcomIrisCodecHevc && type == QcomIrisBufPersist) size = ALIGN(size + NUM_HW_PIC_BUF * 768, DMA_ALIGNMENT);
+    if (q->encoder && q->ten_bit && type == QcomIrisBufLine) {
+        const u32 lcu = q->codec == QcomIrisCodecHevc ? 32 : 16, w = ALIGN(q->dst_width, lcu), h = ALIGN(q->dst_height, lcu);
+        size += enc_line_bit_depth_terms(w, h, q->num_vpp_pipe, true) - enc_line_bit_depth_terms(w, h, q->num_vpp_pipe, false);
+    }
+    /* The one buffer of reference pictures (hfi_buffer_scratch2_enc): as many of the 10-bit size, and its 4096 bytes. */
+    if (q->encoder && q->ten_bit && type == QcomIrisBufScratch2)
+        size = (size - 4096) / enc_reference_picture(q->dst_width, q->dst_height, false) *
+               enc_reference_picture(q->dst_width, q->dst_height, true) + 4096;
     return size;
 }
 

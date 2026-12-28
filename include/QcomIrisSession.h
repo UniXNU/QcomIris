@@ -132,6 +132,7 @@ struct qcom_iris_session {
     bool color_described;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
     bool color_range_set;
+    bool enc_ten_bit;                /* P010 input, coded as HEVC Main 10 */
     bool enc_speed_first;            /* the client prefers speed to quality: the power save mode at any size */
 #endif
     struct qcom_iris_cap_value caps[QcomIrisCapMax];
@@ -164,12 +165,14 @@ int qcom_iris_decoder_start_output(struct qcom_iris_session *, uint32_t output_w
 int qcom_iris_decoder_drain(struct qcom_iris_session *);
 int qcom_iris_decoder_resume(struct qcom_iris_session *);
 
-/* Encoder: the raw input format (NV12, stride and scanlines of the surface), the coded size and frame rate. */
+/* Encoder: the raw input format (NV12; stride in samples and scanlines of the surface), the coded size and frame rate. */
 int qcom_iris_encoder_set_format(struct qcom_iris_session *, uint32_t width, uint32_t height, uint32_t stride, uint32_t scanline,
                                  uint32_t frame_rate);
 #ifdef QCOM_IRIS_ENABLE_ENCODER
 /* Encoder: signal explicit full-range (true, '420f') or limited-range (false, '420v') via HFI_PROP_SIGNAL_COLOR_INFO before input start. */
 int qcom_iris_encoder_set_color_range(struct qcom_iris_session *, bool full_range);
+/* 10-bit input (P010, two bytes a sample), HEVC only, before the session streams; the stride stays in samples. */
+int qcom_iris_encoder_set_ten_bit(struct qcom_iris_session *, bool ten_bit);
 /* The color description of the stream's VUI, in H.273 codes (the same as HFI_PROP_SIGNAL_COLOR_INFO's), before input start. */
 int qcom_iris_encoder_set_color_description(struct qcom_iris_session *, uint32_t primaries, uint32_t transfer, uint32_t matrix);
 #endif

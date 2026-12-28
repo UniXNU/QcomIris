@@ -195,6 +195,10 @@ static int apply_setter(struct qcom_iris_session *s, enum qcom_iris_cap id)
     case SetPipe: return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, cap_value(s, QcomIrisCapPipe));
     case SetProfile: {
         const enum qcom_iris_cap p = h264(s) ? QcomIrisCapProfileH264 : QcomIrisCapProfileHevc;
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+        /* msm_vidc_adjust_profile: Main 10 for 10-bit input, Main for 8-bit. */
+        if (!h264(s)) s->caps[p].value = s->enc_ten_bit ? QcomIrisHevcProfileMain10 : QcomIrisHevcProfileMain;
+#endif
         return property_u32(s, s->caps[p].hfi_id, port, HFI_PAYLOAD_U32_ENUM, cap_value(s, p));
     }
     case SetLevel: {
@@ -391,6 +395,14 @@ void qcom_iris_session_init(struct qcom_iris_session *s, const struct qcom_iris_
     s->output_min_count = 4;
 }
 
+static bool ten_bit(const struct qcom_iris_session *s)
+{
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    if (s->encoder) return s->enc_ten_bit;
+#endif
+    return !s->encoder && s->caps[QcomIrisCapBitDepth].value == BIT_DEPTH_10;
+}
+
 /* ---- internal buffers (iris_buffer.c) ---- */
 static struct qcom_iris_buffer_query query(const struct qcom_iris_session *s)
 {
@@ -403,7 +415,7 @@ static struct qcom_iris_buffer_query query(const struct qcom_iris_session *s)
     q.fw_min_count = s->fw_min_count;
     q.output_min_count = s->output_min_count;
     q.num_vpp_pipe = s->num_vpp_pipe;
-    q.ten_bit = !s->encoder && s->caps[QcomIrisCapBitDepth].value == BIT_DEPTH_10;
+    q.ten_bit = ten_bit(s);
     q.max_mbpf = (8192 * 4352) / 256;
     q.stage = cap_value(s, QcomIrisCapStage);
     q.b_frames = cap_value(s, QcomIrisCapBFrame);
@@ -668,7 +680,7 @@ static int config_param(struct qcom_iris_session *s, uint32_t type, bool input)
     case HFI_PROP_OPB_ENABLE: return property_u32(s, type, port, HFI_PAYLOAD_U32, 1);   /* NV12 output: split mode */
     case HFI_PROP_COLOR_FORMAT:   /* iris_hfi_gen2_set_colorformat: NV12, or P010 for a 10-bit stream (linear, as NV12) */
         return property_u32(s, type, port, HFI_PAYLOAD_U32_ENUM,
-                            !s->encoder && s->caps[QcomIrisCapBitDepth].value == BIT_DEPTH_10 ? HFI_COLOR_FMT_P010 : HFI_COLOR_FMT_NV12);
+                            ten_bit(s) ? HFI_COLOR_FMT_P010 : HFI_COLOR_FMT_NV12);
     case HFI_PROP_LINEAR_STRIDE_SCANLINE: {
         uint32_t stride, scanline;
         if (!s->encoder) {stride = s->dst_width; scanline = s->dst_height;}
@@ -988,6 +1000,12 @@ int qcom_iris_encoder_set_color_range(struct qcom_iris_session *s, bool full_ran
     if (!s->encoder || input_streaming(s)) return -EINVAL_;
     s->color_range_set = true;
     s->full_range = full_range ? 1u : 0u;
+    return 0;
+}
+int qcom_iris_encoder_set_ten_bit(struct qcom_iris_session *s, bool on)
+{
+    if (!s->encoder || input_streaming(s) || output_streaming(s) || (on && s->codec != QcomIrisCodecHevc)) return -EINVAL_;
+    s->enc_ten_bit = on;
     return 0;
 }
 int qcom_iris_encoder_set_color_description(struct qcom_iris_session *s, uint32_t primaries, uint32_t transfer, uint32_t matrix)

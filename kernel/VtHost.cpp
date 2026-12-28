@@ -511,6 +511,7 @@ struct Session {
     uint32_t encStride = 0, encScanline = 0;
     uint32_t encFinishType = cc("ecfr");
     int64_t encLastStamp = -1;
+    bool encTenBit = false;   // the raw input is P010 and the stream HEVC Main 10: by the first frame's pixel format
     int32_t encFullRange = -1;
     // The properties the client set (EncoderProperties, a bit and a value with 16 fraction bits each) and its profile and level.
     static constexpr unsigned EncoderPropertyMax = 32;
@@ -1882,7 +1883,7 @@ bool profileLevel(const Session *s, const char *name, int32_t &profile, int32_t 
     static const struct { const char *name; bool hevc; int32_t profile; } profiles[] = {
         {"H264_ConstrainedBaseline_", false, 1}, {"H264_Baseline_", false, 0}, {"H264_Main_", false, 2}, {"H264_ConstrainedHigh_", false, 17},
         {"H264_High_", false, 4}, {"HEVC_Main_", true, 0},
-        {"HEVC_Main10_", true, 0},   // 8 bits until the raw input is 10-bit
+        {"HEVC_Main10_", true, 0},   // the raw input's bit depth decides (msm_vidc_adjust_profile)
     };
     static const char *const h264Levels[] = {"1_0", "1B", "1_1", "1_2", "1_3", "2_0", "2_1", "2_2", "3_0", "3_1", "3_2", "4_0", "4_1",
                                              "4_2", "5_0", "5_1", "5_2", "6_0"};
@@ -2086,8 +2087,13 @@ uint32_t configurationRecord(const Session *s, uint8_t *out, uint32_t capacity) 
     out[at++] = 0xf0; out[at++] = 0x00;            // min_spatial_segmentation_idc 0
     out[at++] = 0xfc;                              // parallelismType 0
     out[at++] = 0xfd;                              // chroma_format_idc 1
-    out[at++] = 0xf8;                              // bit_depth_luma 8
-    out[at++] = 0xf8;                              // bit_depth_chroma 8
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    const uint8_t depth = s->encTenBit ? 0xfa : 0xf8;
+#else
+    const uint8_t depth = 0xf8;
+#endif
+    out[at++] = depth;                             // bit_depth_luma_minus8
+    out[at++] = depth;                             // bit_depth_chroma_minus8
     out[at++] = 0; out[at++] = 0;                  // avgFrameRate 0
     out[at++] = 0x0f;                              // constantFrameRate 0, numTemporalLayers 1, temporalIdNested 1, length 4
     out[at++] = 3;
@@ -2283,22 +2289,30 @@ void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint3
 #ifdef QCOM_IRIS_ENABLE_ENCODER
 void retireFrame(Session *s, Session::Frame *f);
 
+// The raw input: NV12 (420v, 420f), and for HEVC P010 (x420, xf20) too, Qualcomm's MSM_VIDC_FMT_P010 with the value in the top 10 bits.
+bool tenBitFormat(uint32_t format) { return format == cc("x420") || format == cc("xf20"); }
+bool fullRangeFormat(uint32_t format) { return format == cc("420f") || format == cc("xf20"); }
+bool encoderFormat(const Session *s, uint32_t format) {
+    return format == cc("420v") || format == cc("420f") || (hevcSession(s) && tenBitFormat(format));
+}
+
 // Both queues set up and streaming, for the first frame's pixel format: the client's properties come between esta and then, and
 // the device takes the profile, the frame rate and the color description only before its queues stream. 0 or the device's errno.
 int startEncoderQueues(Session *s, uint32_t format) {
+    const bool full = fullRangeFormat(format);
     const uint32_t width = s->width, height = s->height;
     V4l2Format f = {};
     f.type = TypeOutputMplane;
     f.width = width;
     f.height = height;
-    f.pixelformat = cc("21VN");   // V4L2_PIX_FMT_NV12
+    f.pixelformat = s->encTenBit ? cc("010P") : cc("21VN");   // V4L2_PIX_FMT_P010, _NV12
     f.num_planes = 1;
-    f.quantization = format == cc("420f") ? QuantizationFullRange : QuantizationLimRange;
+    f.quantization = full ? QuantizationFullRange : QuantizationLimRange;
     int r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
     if (r) { failed(92, r); return r; }
     s->encStride = f.planes[0].bytesperline;
     s->encScanline = f.height;
-    s->encFullRange = format == cc("420f");
+    s->encFullRange = full;
     applyEncoderControls(s);
     // A client that names no frame rate: the bits by the frames' times, Qualcomm's own default (TIME_DELTA_BASED_RC).
     setEncoderCtrl(s, IrisCidTimeDeltaRateControl, !encSet(s, PropExpectedFrameRate));
@@ -2360,8 +2374,8 @@ bool feedFrame(Session *s) {
         if (!s->frames[i % 64].fed) { f = &s->frames[i % 64]; break; }
     if (!f) return false;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
-    const bool validFmt = (f->view.format == cc("420v") || f->view.format == cc("420f"));
-    const int32_t frameFullRange = f->view.format == cc("420f") ? 1 : 0;
+    const bool validFmt = encoderFormat(s, f->view.format) && tenBitFormat(f->view.format) == s->encTenBit;
+    const int32_t frameFullRange = fullRangeFormat(f->view.format) ? 1 : 0;
     const bool needRangeChange = validFmt && s->encFullRange != frameFullRange;
     if (needRangeChange) {
         // Wait for any in-flight OUTPUT buffers to return before stopping/reconfiguring the raw port.
@@ -2383,7 +2397,7 @@ bool feedFrame(Session *s) {
     IOLockUnlock(s->lock);
     Mapped &out = s->output[index];
 #ifdef QCOM_IRIS_ENABLE_ENCODER
-    const uint32_t w = s->width, h = s->height;
+    const uint32_t w = s->width * (s->encTenBit ? 2 : 1), h = s->height;   // bytes in a row, rows
     const uint32_t stride = s->encStride ? s->encStride : w;
     const uint32_t scanline = s->encScanline ? s->encScanline : h;
     const uint32_t yBytes = stride * scanline, uvRows = scanline / 2, need = yBytes + stride * uvRows;
@@ -2439,9 +2453,9 @@ bool feedFrame(Session *s) {
         if (!rr) {
             V4l2Format fmt = {};
             fmt.type = TypeOutputMplane;
-            fmt.width = w;
+            fmt.width = s->width;
             fmt.height = h;
-            fmt.pixelformat = cc("21VN");
+            fmt.pixelformat = s->encTenBit ? cc("010P") : cc("21VN");
             fmt.num_planes = 1;
             fmt.planes[0].bytesperline = stride;
             fmt.planes[0].sizeimage = need;
@@ -2680,16 +2694,16 @@ void encoderWorkerMain(void *argument, wait_result_t) {
     thread_terminate(current_thread());
 }
 
-// Epba: the pixel buffers the encoder takes (420v/420f of the session's size). Sent, not waited for: this runs on the guest's thread.
+// Epba: the pixel buffers the encoder takes (420v/420f, for HEVC x420/xf20 too, of the session's size). Sent, not waited for: this runs on the guest's thread.
 void encoderPixelBufferAttributes(Session *s) {
     Plist *p = new Plist();
     uint8_t buffer[512];
     if (!p) return;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
-    const int formats[2] = {p->integer(875704438), p->integer(875704422)};   // '420v', '420f'
+    const int formats[4] = {p->integer(cc("420v")), p->integer(cc("420f")), p->integer(cc("x420")), p->integer(cc("xf20"))};
     const int keys[6] = {p->string("Width"), p->string("Height"), p->string("PixelFormatType"), p->string("BytesPerRowAlignment"),
                          p->string("PlaneAlignment"), p->string("IOSurfaceProperties")};
-    const int values[6] = {p->integer(s->width), p->integer(s->height), p->array(formats, 2), p->integer(64), p->integer(64),
+    const int values[6] = {p->integer(s->width), p->integer(s->height), p->array(formats, hevcSession(s) ? 4 : 2), p->integer(64), p->integer(64),
                            p->dict(nullptr, nullptr, 0)};
 #else
     const int format = p->integer(875704438);   // '420v'
@@ -2786,7 +2800,8 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
             surface = s->holder && lookupSurface(s->surfaces, surfaces[0], view, s->holder);
         }
         if (surface) {
-            if (view.format != cc("420v") && view.format != cc("420f")) {
+            // A session codes one bit depth, its first frame's.
+            if (!encoderFormat(s, view.format) || (s->encLastStamp >= 0 && tenBitFormat(view.format) != s->encTenBit)) {
                 releaseSurface(s->surfaces, view.id);
                 IOLockUnlock(s->surfaceLock);
                 trace("encoder unsupported surface format %#x", view.format);
@@ -2817,10 +2832,6 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     }
     IOLockUnlock(s->surfaceLock);
     if (!surface) { failed(97, int32_t(surfaces[0])); return -12902; }
-    if (view.format != cc("420v") && view.format != cc("420f")) {
-        trace("encoder unsupported surface format %#x", view.format);
-        return -12902;
-    }
     bool forceKey = false;
     Param props;
     if (param(m, n, cc(",fpr"), props))
@@ -2829,6 +2840,7 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
             if (!strcmp(name, "EncoderForceKeyframe") && plistNodeFixed(props.value, props.size, off, value)) forceKey = value != 0;   // kVTEncodeFrameOptionKey_ForceKeyFrame
         });
     IOLockLock(s->lock);
+    if (s->encLastStamp < 0) s->encTenBit = tenBitFormat(view.format);
     if (s->frameHead - s->frameTail >= 64) {
         IOLockUnlock(s->lock);
         if (releaseAfterFeed) {
@@ -2950,6 +2962,7 @@ void teardown(Session *s) {
     s->frameHead = s->frameTail = 0;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
     s->encLastStamp = -1;
+    s->encTenBit = false;
     s->encFailed = false;
 #endif
     s->finishWanted = s->draining = false;
@@ -3003,7 +3016,7 @@ void supportedProperties(Client *c, const Header &h) {
                 "H264_Main_4_2", "H264_Main_5_0", "H264_Main_5_1", "H264_Main_5_2", "H264_Main_AutoLevel", "H264_High_3_0", "H264_High_3_1",
                 "H264_High_3_2", "H264_High_4_0", "H264_High_4_1", "H264_High_4_2", "H264_High_5_0", "H264_High_5_1", "H264_High_5_2",
                 "H264_High_AutoLevel", "H264_ConstrainedHigh_AutoLevel"};
-            static const char *const hevc[] = {"HEVC_Main_AutoLevel"};
+            static const char *const hevc[] = {"HEVC_Main_AutoLevel", "HEVC_Main10_AutoLevel"};
             static const char *const entropy[] = {"CAVLC", "CABAC"};
             for (unsigned i = 0; i < PropCount; ++i) {
                 if (i == PropH264EntropyMode && hevcSession(s)) continue;
