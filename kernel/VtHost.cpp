@@ -1823,6 +1823,7 @@ constexpr struct { const char *name; char type; } EncoderProperties[] = {   // '
     // Taken, and without effect on the stream: the encoder has the one pace and memory, and codes one temporal layer.
     {"Priority", 'n'}, {"InputPixelFormat", 'n'}, {"MaximumRealTimeFrameRate", 'n'}, {"RelaxAverageBitRateTarget", 'b'},
     {"MinimizeMemoryUsage", 'b'}, {"SourceFrameCount", 'n'}, {"QuantizationScalingMatrixPreset", 'n'}, {"BaseLayerFrameRate", 'n'},
+    {"TemporalNoiseReduction", 'b'}, {"TemporalNoiseReductionLatencyMode", 'n'},
 };
 enum : unsigned {
     PropAverageBitRate, PropConstantBitRate, PropExpectedFrameRate, PropMaxKeyFrameInterval, PropMaxKeyFrameIntervalDuration,
