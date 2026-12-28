@@ -990,6 +990,13 @@ int qcom_iris_encoder_set_color_range(struct qcom_iris_session *s, bool full_ran
     s->full_range = full_range ? 1u : 0u;
     return 0;
 }
+int qcom_iris_encoder_set_color_description(struct qcom_iris_session *s, uint32_t primaries, uint32_t transfer, uint32_t matrix)
+{
+    if (!s->encoder || input_streaming(s)) return -EINVAL_;
+    s->color_described = true;
+    s->color_primaries = primaries; s->transfer = transfer; s->matrix = matrix;
+    return 0;
+}
 #endif
 
 /* iris_venc_streamon_input */

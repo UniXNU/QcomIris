@@ -1772,7 +1772,7 @@ constexpr struct { const char *name; char type; } EncoderProperties[] = {   // '
     {"AverageBitRate", 'n'}, {"ConstantBitRate", 'n'}, {"ExpectedFrameRate", 'n'}, {"MaxKeyFrameInterval", 'n'},
     {"MaxKeyFrameIntervalDuration", 'n'}, {"AllowFrameReordering", 'b'}, {"AllowOpenGOP", 'b'}, {"AllowTemporalCompression", 'b'},
     {"MinAllowedFrameQP", 'n'}, {"MaxAllowedFrameQP", 'n'}, {"PrioritizeEncodingSpeedOverQuality", 'b'}, {"ProfileLevel", 'e'},
-    {"H264EntropyMode", 'e'},
+    {"H264EntropyMode", 'e'}, {"ColorPrimaries", 'e'}, {"TransferFunction", 'e'}, {"YCbCrMatrix", 'e'},
     // Taken, and without effect on the stream: the encoder has the one pace and memory, and codes one temporal layer.
     {"Priority", 'n'}, {"InputPixelFormat", 'n'}, {"MaximumRealTimeFrameRate", 'n'}, {"RelaxAverageBitRateTarget", 'b'},
     {"MinimizeMemoryUsage", 'b'}, {"SourceFrameCount", 'n'}, {"QuantizationScalingMatrixPreset", 'n'}, {"BaseLayerFrameRate", 'n'},
@@ -1780,12 +1780,33 @@ constexpr struct { const char *name; char type; } EncoderProperties[] = {   // '
 enum : unsigned {
     PropAverageBitRate, PropConstantBitRate, PropExpectedFrameRate, PropMaxKeyFrameInterval, PropMaxKeyFrameIntervalDuration,
     PropAllowFrameReordering, PropAllowOpenGOP, PropAllowTemporalCompression, PropMinAllowedFrameQP, PropMaxAllowedFrameQP,
-    PropSpeedOverQuality, PropProfileLevel, PropH264EntropyMode, PropCount = sizeof EncoderProperties / sizeof EncoderProperties[0],
+    PropSpeedOverQuality, PropProfileLevel, PropH264EntropyMode, PropColorPrimaries, PropTransferFunction, PropYCbCrMatrix,
+    PropCount = sizeof EncoderProperties / sizeof EncoderProperties[0],
 };
 static_assert(PropCount <= Session::EncoderPropertyMax);
 constexpr uint32_t DefaultBitRate = 20000000, DefaultGop = 2 * 30 - 1;   // the capability tables' (BITRATE_DEFAULT, 2 * DEFAULT_FPS - 1)
 
 bool encSet(const Session *s, unsigned property) { return s->encSet >> property & 1; }
+
+// The colors by CoreVideo's names and their H.273 codes (CVColorPrimariesGetIntegerCodePointForString and its like), which are
+// HFI_PROP_SIGNAL_COLOR_INFO's too (enum msm_vidc_color_primaries, _transfer_characteristics, _matrix_coefficients).
+constexpr struct { unsigned property; uint8_t code; const char *name; } EncoderColors[] = {
+    {PropColorPrimaries, 1, "ITU_R_709_2"}, {PropColorPrimaries, 5, "EBU_3213"}, {PropColorPrimaries, 6, "SMPTE_C"},
+    {PropColorPrimaries, 9, "ITU_R_2020"}, {PropColorPrimaries, 11, "DCI_P3"}, {PropColorPrimaries, 12, "P3_D65"},
+    {PropTransferFunction, 1, "ITU_R_709_2"}, {PropTransferFunction, 7, "SMPTE_240M_1995"}, {PropTransferFunction, 8, "Linear"},
+    {PropTransferFunction, 13, "IEC_sRGB"}, {PropTransferFunction, 14, "ITU_R_2020"}, {PropTransferFunction, 16, "SMPTE_ST_2084_PQ"},
+    {PropTransferFunction, 17, "SMPTE_ST_428_1"}, {PropTransferFunction, 18, "ITU_R_2100_HLG"},
+    {PropYCbCrMatrix, 1, "ITU_R_709_2"}, {PropYCbCrMatrix, 6, "ITU_R_601_4"}, {PropYCbCrMatrix, 7, "SMPTE_240M_1995"},
+    {PropYCbCrMatrix, 9, "ITU_R_2020"},
+};
+constexpr uint8_t ColorUnspecified = 2;
+uint8_t encoderColor(const Session *s, unsigned property) {
+    return encSet(s, property) ? uint8_t(s->encValue[property] >> 16) : ColorUnspecified;
+}
+const char *encoderColorName(const Session *s, unsigned property) {
+    for (const auto &c : EncoderColors) if (c.property == property && c.code == encoderColor(s, property)) return c.name;
+    return nullptr;
+}
 
 void setEncoderCtrl(Session *s, uint32_t cid, uint32_t val) {
     uint32_t control[2] = {cid, val};
@@ -1841,6 +1862,10 @@ void pushEncoderProperty(Session *s, unsigned property) {
         if (s->encLevel >= 0) setEncoderCtrl(s, hevc ? CidHevcLevel : CidH264Level, uint32_t(s->encLevel));
         break;
     case PropH264EntropyMode: if (!hevc) setEncoderCtrl(s, CidH264EntropyMode, value != 0); break;   // CAVLC 0, CABAC 1
+    case PropColorPrimaries: case PropTransferFunction: case PropYCbCrMatrix:
+        setEncoderCtrl(s, IrisCidColorDescription, uint32_t(encoderColor(s, PropColorPrimaries)) << 16 |
+                       uint32_t(encoderColor(s, PropTransferFunction)) << 8 | encoderColor(s, PropYCbCrMatrix));
+        break;
     default: break;
     }
 }
@@ -1889,9 +1914,13 @@ int setEncoderProperty(Session *s, const char *name, const uint8_t *p, uint32_t 
     } else if (property == PropH264EntropyMode) {
         if (!plistNodeString(p, n, off, text, sizeof text)) return -12902;
         value = strcmp(text, "CAVLC") ? 1 << 16 : 0;
+    } else if (property >= PropColorPrimaries && property <= PropYCbCrMatrix) {
+        if (!plistNodeString(p, n, off, text, sizeof text)) return -12902;
+        for (const auto &c : EncoderColors) if (c.property == property && !strcmp(c.name, text)) value = int64_t(c.code) << 16;
+        if (!value) value = ColorUnspecified << 16;   // one the stream has no code for
     } else if (!plistNodeFixed(p, n, off, value) || value < 0) {
         // One of those without effect may be of any type.
-        if (property <= PropH264EntropyMode) return -12902;
+        if (property <= PropYCbCrMatrix) return -12902;
         value = 0;
     }
     s->encValue[property] = value;
@@ -1943,6 +1972,10 @@ int encoderProperty(const Session *s, const char *name, Plist &p) {
     }
     if (property == PropProfileLevel) return p.string(s->encProfileName);
     if (property == PropH264EntropyMode) return p.string(s->encValue[property] ? "CABAC" : "CAVLC");
+    if (property >= PropColorPrimaries && property <= PropYCbCrMatrix) {
+        const char *color = encoderColorName(s, property);
+        return color ? p.string(color) : -1;
+    }
     return EncoderProperties[property].type == 'b' ? p.boolean(s->encValue[property] != 0) : p.fixed16(uint64_t(s->encValue[property]));
 }
 #endif
@@ -2067,6 +2100,14 @@ uint32_t configurationRecord(const Session *s, uint8_t *out, uint32_t capacity) 
     return at;
 }
 
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+// The colors in the format description, as Apple's encoder puts them there beside the stream's own (kCMFormatDescriptionExtension_).
+constexpr struct { unsigned property; const char *key; } ColorExtensions[] = {
+    {PropColorPrimaries, "CVImageBufferColorPrimaries"}, {PropTransferFunction, "CVImageBufferTransferFunction"},
+    {PropYCbCrMatrix, "CVImageBufferYCbCrMatrix"},
+};
+#endif
+
 // Efds: the guest makes the stream's format description (and answers with it, which this host does not need).
 bool describeToGuest(Session *s) {
     uint8_t record[1024];
@@ -2078,9 +2119,15 @@ bool describeToGuest(Session *s) {
     if (p && message) {
         const int atomKeys[1] = {p->string(hevcSession(s) ? "hvcC" : "avcC")};
         const int atomValues[1] = {p->data(record, recordSize)};
-        const int keys[2] = {p->string("FormatName"), p->string("SampleDescriptionExtensionAtoms")};
-        const int values[2] = {p->string(hevcSession(s) ? "HEVC" : "H.264"), p->dict(atomKeys, atomValues, 1)};
-        const int extensions = p->dict(keys, values, 2);
+        int keys[8] = {p->string("FormatName"), p->string("SampleDescriptionExtensionAtoms")};
+        int values[8] = {p->string(hevcSession(s) ? "HEVC" : "H.264"), p->dict(atomKeys, atomValues, 1)};
+        uint32_t count = 2;
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+        for (const auto &c : ColorExtensions)
+            if (const char *name = encoderColorName(s, c.property)) { keys[count] = p->string(c.key); values[count++] = p->string(name); }
+        keys[count] = p->string("FullRangeVideo"); values[count++] = p->boolean(s->encFullRange > 0);
+#endif
+        const int extensions = p->dict(keys, values, count);
         const uint64_t request = __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED);
         Writer w(message, 4096);
         w.header(cc("Efds"), FlagHostRequest, s->uuid, request);
@@ -2136,6 +2183,20 @@ void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint3
         a.end(atomEntry);
         a.end(atoms);
         a.end(entry);
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+        for (const auto &c : ColorExtensions) {
+            const char *name = encoderColorName(s, c.property);
+            if (!name) continue;
+            const uint32_t color = a.begin(cc("keyv"));
+            stringKey(a, c.key);
+            plistLeaf(a, cc("strk"), 's', name, uint32_t(strlen(name)));   // a string value's leaf is a string key's
+            a.end(color);
+        }
+        const uint32_t range = a.begin(cc("keyv"));
+        stringKey(a, "FullRangeVideo");
+        plistLeaf(a, cc("bulv"), 'b', nullptr, s->encFullRange > 0);
+        a.end(range);
+#endif
         a.end(dict);
         a.end(extn);
         a.end(fdsc);
@@ -2904,6 +2965,12 @@ void supportedProperties(Client *c, const Header &h) {
                 const int v[3] = {enumeration, readWrite, p->array(items, n)};
                 return p->dict(typeKeys, v, 3);
             };
+            auto colors = [&](unsigned property) {
+                const char *list[8];
+                unsigned n = 0;
+                for (const auto &c : EncoderColors) if (c.property == property) list[n++] = c.name;
+                return enumerated(list, n);
+            };
             static const char *const h264[] = {   // the kVTProfileLevel_H264_ constants of these profiles
                 "H264_Baseline_1_3", "H264_Baseline_3_0", "H264_Baseline_3_1", "H264_Baseline_3_2", "H264_Baseline_4_0", "H264_Baseline_4_1",
                 "H264_Baseline_4_2", "H264_Baseline_5_0", "H264_Baseline_5_1", "H264_Baseline_5_2", "H264_Baseline_AutoLevel",
@@ -2918,6 +2985,7 @@ void supportedProperties(Client *c, const Header &h) {
                 names[count] = p->string(EncoderProperties[i].name);
                 values[count++] = i == PropProfileLevel ? (hevcSession(s) ? enumerated(hevc, sizeof hevc / sizeof hevc[0]) : enumerated(h264, sizeof h264 / sizeof h264[0]))
                                   : i == PropH264EntropyMode ? enumerated(entropy, 2)
+                                  : i >= PropColorPrimaries && i <= PropYCbCrMatrix ? colors(i)
                                   : EncoderProperties[i].type == 'b' ? booleans : numbers;
             }
         }

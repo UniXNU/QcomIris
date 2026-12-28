@@ -1349,6 +1349,11 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         GuestMsg rep = g.waitReply(cc("emul"), req);
         int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
     }
+    if (isHevc) {
+        sendEsetStr("ColorPrimaries", "P3_D65");
+        sendEsetStr("TransferFunction", "ITU_R_709_2");
+        sendEsetStr("YCbCrMatrix", "ITU_R_709_2");
+    }
     sendEsetBool("AllowFrameReordering", true);
     sendEsetStr("ProfileLevel", isHevc ? "HEVC_Main_AutoLevel" : "H264_High_4_1");
 
@@ -1419,7 +1424,7 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         IOLockLock(&gDeviceLock);
         const FwSession &fw = gFwSessions.begin()->second;
         const uint32_t yBytes = expectStride * expectScanline;
-        CHECK(fw.sawSignalColorInfo == (isHevc ? 0x36000003u : 0x34000003u));
+        CHECK(fw.sawSignalColorInfo == (isHevc ? 0x370c0101u : 0x34000003u));
         colorCountAfterF1 = fw.signalColorInfoCount;
         CHECK(fw.lastInputData.size() >= yBytes + expectStride * (expectScanline / 2));
         CHECK(fw.lastInputData[0] == 0x33 && fw.lastInputData[w - 1] == 0x33);
@@ -1484,8 +1489,8 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
     /* Alternate range ('420f' <-> '420v') must reconfigure HFI_PROP_SIGNAL_COLOR_INFO cleanly! */
     {
         const uint32_t altFmt = isHevc ? cc("420v") : cc("420f");
-        const uint32_t altColor = isHevc ? 0x34000003u : 0x36000003u;
-        const uint32_t origColor = isHevc ? 0x36000003u : 0x34000003u;
+        const uint32_t altColor = isHevc ? 0x350c0101u : 0x36000003u;
+        const uint32_t origColor = isHevc ? 0x370c0101u : 0x34000003u;
         FakeSurface *altSurf = createSurface(502, altFmt, w, h, false);
         for (uint32_t y = 0; y < h; ++y)
             memset(altSurf->mem + altSurf->plane0Off + y * altSurf->stride, 0x44, w);

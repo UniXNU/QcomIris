@@ -170,6 +170,8 @@ int qcom_iris_encoder_set_format(struct qcom_iris_session *, uint32_t width, uin
 #ifdef QCOM_IRIS_ENABLE_ENCODER
 /* Encoder: signal explicit full-range (true, '420f') or limited-range (false, '420v') via HFI_PROP_SIGNAL_COLOR_INFO before input start. */
 int qcom_iris_encoder_set_color_range(struct qcom_iris_session *, bool full_range);
+/* The color description of the stream's VUI, in H.273 codes (the same as HFI_PROP_SIGNAL_COLOR_INFO's), before input start. */
+int qcom_iris_encoder_set_color_description(struct qcom_iris_session *, uint32_t primaries, uint32_t transfer, uint32_t matrix);
 #endif
 int qcom_iris_encoder_start_input(struct qcom_iris_session *);
 int qcom_iris_encoder_start_output(struct qcom_iris_session *);
