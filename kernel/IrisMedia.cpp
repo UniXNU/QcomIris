@@ -580,6 +580,7 @@ int encGetControl(Media *m, uint32_t *control) {
 int encSetControl(Media *m, uint32_t *control) {
     if (!m->opened) return Einval;
     if (control[0] == CidForceKeyFrame) return qcom_iris_encoder_request_sync_frame(&m->iris) ? Eio : 0;
+    if (control[0] == IrisCidSpeedOverQuality) { m->iris.enc_speed_first = control[1] != 0; return 0; }
     enum qcom_iris_cap cap;
     if (!encControlCap(m, control[0], &cap)) return Einval;
     if ((m->inputOn || m->outputOn) && !(m->iris.caps[cap].flags & QcomIrisCapDynamic)) return Ebusy;

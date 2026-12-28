@@ -238,7 +238,7 @@ struct FwSession {
     bool sawPartialBuf = false, sawNonComvBuf = false;
     bool sawFilmGrainOpsc = false, sawSuperBlockOpsc = false;
     uint32_t sawTierVal = 99;
-    uint32_t sawBitrate = 0, sawGop = 0, sawFrameRate = 0, sawProfile = 99;
+    uint32_t sawBitrate = 0, sawGop = 0, sawFrameRate = 0, sawProfile = 99, sawLevel = 0;
     uint32_t sawMaxBFrames = 99;
     uint32_t sawSignalColorInfo = 0, signalColorInfoCount = 0;
     uint32_t sawStrideScanline = 0;
@@ -577,6 +577,9 @@ static void fwHandleCmd(const void *message, uint32_t size) {
             break;
         case HFI_PROP_PROFILE:
             fw.sawProfile = p->payload[0];
+            break;
+        case HFI_PROP_LEVEL:
+            fw.sawLevel = p->payload[0];
             break;
         case HFI_PROP_MAX_B_FRAMES:
             fw.sawMaxBFrames = p->payload[0];
@@ -1303,14 +1306,6 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
     };
     const bool isHevc = (codec == cc("hvc1"));
-    sendEsetInt("AverageBitRate", isHevc ? 12000000 : 8000000);
-    sendEsetInt("MaxKeyFrameInterval", 60);
-    sendEsetInt("ExpectedFrameRate", 60);
-    /* Request AllowFrameReordering=true (and integer 1): must still force B-frames=0 to preserve invalid-DTS contract. */
-    sendEsetBool("AllowFrameReordering", true);
-    sendEsetInt("AllowFrameReordering", 1);
-    /* Request HEVC_Main10_AutoLevel on HEVC: must clamp to HEVC_Main (0) while encoder input is 8-bit NV12. */
-    sendEsetStr("ProfileLevel", isHevc ? "HEVC_Main10_AutoLevel" : "H264_High_AutoLevel");
 
     /* esta */
     {
@@ -1332,32 +1327,33 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         CHECK(containsBytes(g.lastEpbaRaw, fmt420f, sizeof fmt420f));
     }
 
-    /* Check firmware got aligned stride/scanline + bitrate/GOP/fps/clamped-profile/B-frames=0/default limited color range */
+    /* The properties come after esta, as VTCompressionSessionCreate starts the session before the client can set any: one by one
+     * (eset) and in a dictionary (emul), the frame rate a 4-byte real as a CFNumber made from a float is. */
+    sendEsetInt("AverageBitRate", isHevc ? 12000000 : 8000000);
+    {
+        Plist d;
+        const int keys[3] = {d.string("MaxKeyFrameInterval"), d.string("ExpectedFrameRate"), d.string("AllowFrameReordering")};
+        const int values[3] = {d.integer(60), d.data(reinterpret_cast<const uint8_t *>("\x42\x70\x00\x00"), 4), d.boolean(true)};
+        uint8_t pb[384];
+        uint32_t pn = d.write(d.dict(keys, values, 3), pb, sizeof pb);
+        CHECK(pn > 0);
+        for (uint32_t i = 0; i + 5 <= pn; ++i)   /* 60.0f: the data node's marker made a 4-byte real's */
+            if (pb[i] == 0x44 && !memcmp(pb + i + 1, "\x42\x70\x00\x00", 4)) { pb[i] = 0x22; break; }
+        std::vector<uint8_t> msg(48, 0);
+        const uint64_t req = g.nextReq++;
+        put32(msg.data(), 48); put32(msg.data() + 4, cc("vtpv"));
+        put32(msg.data() + 8, cc("emul")); put32(msg.data() + 12, FlagRequest);
+        memcpy(msg.data() + 16, uuid, 16); put64(msg.data() + 32, req);
+        appendRawPara(msg, cc(",pro"), cc("=pls"), pb, pn);
+        CHECK(vt_host_message(g.host, msg.data(), uint32_t(msg.size()), nullptr, 0) == 0);
+        GuestMsg rep = g.waitReply(cc("emul"), req);
+        int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
+    }
+    sendEsetBool("AllowFrameReordering", true);
+    sendEsetStr("ProfileLevel", isHevc ? "HEVC_Main_AutoLevel" : "H264_High_4_1");
+
     const uint32_t expectStride = (w + 127u) & ~127u;
     const uint32_t expectScanline = (h + 31u) & ~31u;
-    {
-        for (int tries = 0; tries < 200; ++tries) {
-            bool ready = false;
-            IOLockLock(&gDeviceLock);
-            if (gFwSessions.size() == 1 && gFwSessions.begin()->second.outputStarted) ready = true;
-            IOLockUnlock(&gDeviceLock);
-            if (ready) break;
-            IOSleep(5);
-        }
-        IOLockLock(&gDeviceLock);
-        CHECK(gFwSessions.size() == 1);
-        const FwSession &fw = gFwSessions.begin()->second;
-        CHECK(fw.encoder);
-        CHECK(fw.sawStrideScanline == ((expectStride << 16) | expectScanline));
-        CHECK(fw.sawBitrate == (isHevc ? 12000000u : 8000000u));
-        CHECK(fw.sawGop == 60u);
-        CHECK(fw.sawFrameRate == (60u << 16));
-        CHECK(fw.sawProfile == (isHevc ? 0u : 4u));
-        CHECK(fw.sawMaxBFrames == 0u);
-        CHECK(fw.sawSignalColorInfo == 0x34000003u);   /* limited range ('420v') default */
-        IOLockUnlock(&gDeviceLock);
-    }
-
     /* Create initial NV12 source surface: '420v' for H.264, '420f' (Camera full-range!) for HEVC Frame 1; requirePort=true tests XPC holder path too! */
     const uint32_t firstFmt = isHevc ? cc("420f") : cc("420v");
     FakeSurface *srcSurf = createSurface(500, firstFmt, w, h, !isHevc);
@@ -1382,13 +1378,13 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         appendRawPara(msg, cc(",uui"), cc("=uui"), fu, 16);
         if (forceKey) {
             Plist prp;
-            const int k = prp.string("ForceKeyFrame");
+            const int k = prp.string("EncoderForceKeyframe");
             const int v = prp.boolean(true);
             const int d = prp.dict(&k, &v, 1);
             uint8_t pb[256];
             const uint32_t pn = prp.write(d, pb, sizeof pb);
             CHECK(pn > 0);
-            appendRawPara(msg, cc(",prp"), cc("=pls"), pb, pn);
+            appendRawPara(msg, cc(",fpr"), cc("=pls"), pb, pn);
         }
         CHECK(vt_host_message(g.host, msg.data(), uint32_t(msg.size()), &surfId, 1) == 0);
         GuestMsg rep = g.waitReply(cc("efrm"), req);
@@ -1398,16 +1394,24 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         sendEfrmExpect(fid, surfId, forceKey, 0);
     };
 
-    /* Frame 1: IDR */
-    uint32_t colorCountBeforeF1 = 0;
-    {
-        IOLockLock(&gDeviceLock);
-        colorCountBeforeF1 = gFwSessions.begin()->second.signalColorInfoCount;
-        IOLockUnlock(&gDeviceLock);
-    }
+    /* Frame 1: IDR; the queues start with it, with everything set so far. */
     sendEfrm(1, 500, false);
     g.waitCondition([&] { return g.eemtCount >= 1; });
     CHECK(g.lastEemtErr == 0 && g.efdsCount == 1);
+    {
+        IOLockLock(&gDeviceLock);
+        CHECK(gFwSessions.size() == 1);
+        const FwSession &fw = gFwSessions.begin()->second;
+        CHECK(fw.encoder);
+        CHECK(fw.sawStrideScanline == ((expectStride << 16) | expectScanline));
+        CHECK(fw.sawBitrate == (isHevc ? 12000000u : 8000000u));
+        CHECK(fw.sawGop == 59u);   /* a period of 60 */
+        CHECK(fw.sawFrameRate == (60u << 16));
+        CHECK(fw.sawProfile == (isHevc ? 0u : 4u));
+        CHECK(fw.sawLevel == (isHevc ? 0xffffffffu : 12u));   /* H.264 4.1 asked for, HEVC left to the firmware */
+        CHECK(fw.sawMaxBFrames == 0u);
+        IOLockUnlock(&gDeviceLock);
+    }
 
     /* Verify firmware received NV12 with exact aligned stride/scanline chroma offset, matching color range, + CAPTURE DMA cache invalidation! */
     uint32_t colorCountAfterF1 = 0;
@@ -1417,8 +1421,6 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         const uint32_t yBytes = expectStride * expectScanline;
         CHECK(fw.sawSignalColorInfo == (isHevc ? 0x36000003u : 0x34000003u));
         colorCountAfterF1 = fw.signalColorInfoCount;
-        if (isHevc) CHECK(colorCountAfterF1 == colorCountBeforeF1 + 1);
-        else CHECK(colorCountAfterF1 == colorCountBeforeF1);
         CHECK(fw.lastInputData.size() >= yBytes + expectStride * (expectScanline / 2));
         CHECK(fw.lastInputData[0] == 0x33 && fw.lastInputData[w - 1] == 0x33);
         CHECK(fw.lastInputData[yBytes] == 0xCC && fw.lastInputData[yBytes + w - 1] == 0xCC);

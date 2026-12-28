@@ -13,6 +13,10 @@ enum : unsigned { IrisMediaDecoder = 0, IrisMediaEncoder = 1, IrisMediaDevices =
 #else
 enum : unsigned { IrisMediaDecoder = 0, IrisMediaDevices = 1 };
 #endif
+/* Controls of the encoder that V4L2 has none for. */
+enum : uint32_t {
+    IrisCidSpeedOverQuality = 0x08000001,   /* the power save quality mode at any size */
+};
 unsigned iris_media_devices(void);
 /* True once the VPU platform is ready. */
 bool iris_media_is_up(unsigned device);

@@ -508,9 +508,15 @@ struct Session {
     bool describedToGuest = false;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
     uint32_t encStride = 0, encScanline = 0;
-    uint32_t encBitrate = 0, encGopSize = 0, encFrameRate = 0;
     uint32_t encFinishType = cc("ecfr");
-    int32_t encProfile = -1, encLevel = -1, encAllowBFrames = 0, encFullRange = -1;
+    int32_t encFullRange = -1;
+    // The properties the client set (EncoderProperties, a bit and a value with 16 fraction bits each) and its profile and level.
+    static constexpr unsigned EncoderPropertyMax = 32;
+    uint32_t encSet = 0;
+    int64_t encValue[EncoderPropertyMax] = {};
+    int32_t encProfile = 0, encLevel = -1;
+    char encProfileName[40] = "";
+    bool encFailed = false;   // the device refused to start or failed: no frame of the session will be coded
 #endif
 
     // The host's own requests to the guest (Dbuf, Demt) and the guest's replies to them.
@@ -1657,11 +1663,15 @@ enum : uint32_t {
     IocSParm = 22,
     CidBFrames = 0x009909ca, CidGopSize = 0x009909cb, CidBitrateMode = 0x009909ce, CidBitrate = 0x009909cf,
     CidBitratePeak = 0x009909d0, CidHeaderMode = 0x009909d8, CidForceKeyFrame = 0x009909e5,
+    CidH264MinQp = 0x00990a61, CidH264MaxQp = 0x00990a62, CidH264EntropyMode = 0x00990a65,
     CidH264Level = 0x00990a67, CidH264Profile = 0x00990a6b,
+    CidHevcMinQp = 0x00990b58, CidHevcMaxQp = 0x00990b59,
     CidHevcProfile = 0x00990b67, CidHevcLevel = 0x00990b68,
     CidPrependSpsPpsToIdr = 0x00990b84,
     QuantizationDefault = 0, QuantizationFullRange = 1, QuantizationLimRange = 2,
 };
+
+bool hevcSession(const Session *s);
 
 uint64_t plistReadBE(const uint8_t *p, uint32_t bytes) {
     uint64_t v = 0;
@@ -1695,39 +1705,41 @@ bool plistLength(const uint8_t *p, uint32_t n, uint64_t &at, uint8_t marker, uin
     return true;
 }
 
-bool plistNodeInt(const uint8_t *p, uint32_t n, uint64_t off, int64_t &out) {
+// A number (or bool) with 16 fraction bits: CFNumbers come as integers or as 4- or 8-byte reals (a frame rate is a float).
+bool plistNodeFixed(const uint8_t *p, uint32_t n, uint64_t off, int64_t &out) {
     const uint8_t m = p[off];
-    if (m == 0x08) { out = 0; return true; }
-    if (m == 0x09) { out = 1; return true; }
+    if (m == 0x08 || m == 0x09) { out = m == 0x09 ? 1 << 16 : 0; return true; }
+    const uint32_t bytes = 1u << (m & 0x0f);
+    if (((m & 0xf0) != 0x10 && (m & 0xf0) != 0x20) || (m & 0x0f) > 3 || off + 1 + bytes > n - 32) return false;
+    const uint64_t bits = plistReadBE(p + off + 1, bytes);
     if ((m & 0xf0) == 0x10) {
-        const uint32_t bytes = 1u << (m & 0x0f);
-        if (bytes > 8 || off + 1 + bytes > n - 32) return false;
-        out = int64_t(plistReadBE(p + off + 1, bytes));
+        const int64_t v = int64_t(bits);   // shorter ones are unsigned, 8-byte ones signed (CFBinaryPList)
+        if (v > (1LL << 46) || v < -(1LL << 46)) return false;
+        out = v * (1 << 16);
         return true;
     }
-    if ((m & 0xf0) == 0x20) {
-        const uint32_t bytes = 1u << (m & 0x0f);
-        if (bytes != 8 || off + 9 > n - 32) return false;
-        const uint64_t bits = be64(p + off + 1);
-        const int exp = int((bits >> 52) & 0x7ffu) - 1023;
-        if (exp < 0) { out = 0; return true; }
-        if (exp > 62) return false;
-        const uint64_t mant = (bits & ((1ULL << 52) - 1)) | (1ULL << 52);
-        const uint64_t mag = exp >= 52 ? (mant << (exp - 52)) : (mant >> (52 - exp));
-        out = (bits >> 63) ? -int64_t(mag) : int64_t(mag);
-        return true;
-    }
-    return false;
+    if (bytes != 4 && bytes != 8) return false;
+    const int fraction = bytes == 8 ? 52 : 23, width = bytes == 8 ? 11 : 8;
+    const int exponent = int((bits >> fraction) & ((1u << width) - 1)) - ((1 << (width - 1)) - 1);
+    if (exponent > 45) return false;
+    const uint64_t mantissa = (bits & ((1ULL << fraction) - 1)) | 1ULL << fraction;
+    const int shift = exponent - fraction + 16;
+    const uint64_t magnitude = shift >= 0 ? mantissa << shift : shift > -64 ? mantissa >> -shift : 0;
+    out = bits >> (bytes * 8 - 1) ? -int64_t(magnitude) : int64_t(magnitude);
+    return true;
 }
 
-bool plistInt(const uint8_t *p, uint32_t n, int64_t &out) {
-    uint32_t offsetSize, refSize; uint64_t objects, top, table, off;
-    if (!plistMeta(p, n, offsetSize, refSize, objects, top, table)) return false;
-    if (!plistObjOffset(p, n, offsetSize, objects, table, top, off)) return false;
-    return plistNodeInt(p, n, off, out);
+bool plistNodeString(const uint8_t *p, uint32_t n, uint64_t off, char *out, uint32_t outSize) {
+    if ((p[off] & 0xf0) != 0x50) return false;
+    uint64_t at = off + 1, length = 0;
+    if (!plistLength(p, n, at, p[off], length) || at + length > n - 32 || length >= outSize) return false;
+    memcpy(out, p + at, length);
+    out[length] = 0;
+    return true;
 }
 
-bool plistDictBool(const uint8_t *p, uint32_t n, const char *key, bool &out) {
+// Each entry of a property list whose top object is a dictionary: visit(name, offset of the value).
+template <typename Visit> bool plistEachEntry(const uint8_t *p, uint32_t n, Visit visit) {
     uint32_t offsetSize, refSize; uint64_t objects, top, table, off;
     if (!plistMeta(p, n, offsetSize, refSize, objects, top, table)) return false;
     if (!plistObjOffset(p, n, offsetSize, objects, table, top, off)) return false;
@@ -1735,81 +1747,203 @@ bool plistDictBool(const uint8_t *p, uint32_t n, const char *key, bool &out) {
     uint64_t at = off + 1, count = 0;
     if (!plistLength(p, n, at, p[off], count)) return false;
     if (count > (n - 32 - at) / (2 * refSize)) return false;
-    const size_t keyLen = strlen(key);
     for (uint64_t i = 0; i < count; ++i) {
         const uint64_t kRef = plistReadBE(p + at + i * refSize, refSize);
         const uint64_t vRef = plistReadBE(p + at + (count + i) * refSize, refSize);
         uint64_t kOff, vOff;
-        if (!plistObjOffset(p, n, offsetSize, objects, table, kRef, kOff) ||
-            !plistObjOffset(p, n, offsetSize, objects, table, vRef, vOff)) continue;
-        if ((p[kOff] & 0xf0) != 0x50) continue;
-        uint64_t kAt = kOff + 1, kLen = 0;
-        if (!plistLength(p, n, kAt, p[kOff], kLen) || kAt + kLen > n - 32) continue;
-        if (kLen != keyLen || memcmp(p + kAt, key, keyLen)) continue;
-        int64_t iv = 0;
-        if (!plistNodeInt(p, n, vOff, iv)) return false;
-        out = iv != 0;
-        return true;
+        char name[64];
+        if (plistObjOffset(p, n, offsetSize, objects, table, kRef, kOff) && plistObjOffset(p, n, offsetSize, objects, table, vRef, vOff) &&
+            plistNodeString(p, n, kOff, name, sizeof name))
+            visit(static_cast<const char *>(name), vOff);
     }
-    return false;
+    return true;
 }
+
+bool plistTop(const uint8_t *p, uint32_t n, uint64_t &off) {
+    uint32_t offsetSize, refSize; uint64_t objects, top, table;
+    return plistMeta(p, n, offsetSize, refSize, objects, top, table) && plistObjOffset(p, n, offsetSize, objects, table, top, off);
+}
+
+// The encoder's properties. VTCompressionSessionSetProperty(ies) answers kVTPropertyNotSupportedErr itself for one the encoder's
+// dictionary (esup) does not have, and never sends it; the camera's recorder (BWVideoCompressorNode) gives up its session on that
+// answer, and AVAssetWriter refuses the settings. So the dictionary has every property the two set that VideoToolbox does not take
+// itself (kVTCompressionPropertyKey_RealTime and the like), typed as Apple's hardware encoder types them.
+constexpr struct { const char *name; char type; } EncoderProperties[] = {   // 'n' a number, 'b' a boolean, 'e' an enumeration
+    {"AverageBitRate", 'n'}, {"ConstantBitRate", 'n'}, {"ExpectedFrameRate", 'n'}, {"MaxKeyFrameInterval", 'n'},
+    {"MaxKeyFrameIntervalDuration", 'n'}, {"AllowFrameReordering", 'b'}, {"AllowOpenGOP", 'b'}, {"AllowTemporalCompression", 'b'},
+    {"MinAllowedFrameQP", 'n'}, {"MaxAllowedFrameQP", 'n'}, {"PrioritizeEncodingSpeedOverQuality", 'b'}, {"ProfileLevel", 'e'},
+    {"H264EntropyMode", 'e'},
+    // Taken, and without effect on the stream: the encoder has the one pace and memory, and codes one temporal layer.
+    {"Priority", 'n'}, {"InputPixelFormat", 'n'}, {"MaximumRealTimeFrameRate", 'n'}, {"RelaxAverageBitRateTarget", 'b'},
+    {"MinimizeMemoryUsage", 'b'}, {"SourceFrameCount", 'n'}, {"QuantizationScalingMatrixPreset", 'n'}, {"BaseLayerFrameRate", 'n'},
+};
+enum : unsigned {
+    PropAverageBitRate, PropConstantBitRate, PropExpectedFrameRate, PropMaxKeyFrameInterval, PropMaxKeyFrameIntervalDuration,
+    PropAllowFrameReordering, PropAllowOpenGOP, PropAllowTemporalCompression, PropMinAllowedFrameQP, PropMaxAllowedFrameQP,
+    PropSpeedOverQuality, PropProfileLevel, PropH264EntropyMode, PropCount = sizeof EncoderProperties / sizeof EncoderProperties[0],
+};
+static_assert(PropCount <= Session::EncoderPropertyMax);
+constexpr uint32_t DefaultBitRate = 20000000, DefaultGop = 2 * 30 - 1;   // the capability tables' (BITRATE_DEFAULT, 2 * DEFAULT_FPS - 1)
+
+bool encSet(const Session *s, unsigned property) { return s->encSet >> property & 1; }
 
 void setEncoderCtrl(Session *s, uint32_t cid, uint32_t val) {
     uint32_t control[2] = {cid, val};
     (void)ioctl(s, IocSCtrl, control, sizeof control, sizeof control);
 }
 
-void applyEncoderControls(Session *s) {
-    if (s->encFrameRate) {
+// The frames between two key frames (HFI_PROP_MAX_GOP_FRAMES counts those after the key frame: the tables' 59 is a period of 60 at
+// 30 a second), where MaxKeyFrameInterval is the period, 1 every frame a key frame; the shorter of it and the duration's.
+uint32_t encoderGop(const Session *s) {
+    if (encSet(s, PropAllowTemporalCompression) && !s->encValue[PropAllowTemporalCompression]) return 0;
+    int64_t period = encSet(s, PropMaxKeyFrameInterval) ? s->encValue[PropMaxKeyFrameInterval] >> 16 : 0;
+    if (encSet(s, PropMaxKeyFrameIntervalDuration) && s->encValue[PropMaxKeyFrameIntervalDuration] > 0) {
+        int64_t duration = s->encValue[PropMaxKeyFrameIntervalDuration];
+        if (duration > 3600LL << 16) duration = 3600LL << 16;
+        const int64_t rate = encSet(s, PropExpectedFrameRate) ? s->encValue[PropExpectedFrameRate] : 30 << 16;
+        const int64_t frames = (rate * duration + (1LL << 31)) >> 32;
+        if (!period || frames < period) period = frames ? frames : 1;
+    }
+    if (period <= 0) return DefaultGop;
+    return period > 0x7fffffff ? 0x7fffffffu : uint32_t(period - 1);
+}
+
+// One property to the device: at once for those it takes while it streams, before the queues start for the others.
+void pushEncoderProperty(Session *s, unsigned property) {
+    const bool hevc = hevcSession(s);
+    const int64_t value = s->encValue[property];
+    switch (property) {
+    case PropConstantBitRate:
+        setEncoderCtrl(s, CidBitrateMode, value > 0 ? 1 : 0);   // V4L2_MPEG_VIDEO_BITRATE_MODE_CBR, _VBR
+        [[fallthrough]];
+    case PropAverageBitRate:
+        if (value > 0) setEncoderCtrl(s, CidBitrate, value >> 16 > 245000000 ? 245000000u : uint32_t(value >> 16));
+        break;
+    case PropExpectedFrameRate: {
         uint32_t parm[51] = {};
         parm[0] = TypeOutputMplane;
         parm[3] = 1;
-        parm[4] = s->encFrameRate;
-        (void)ioctl(s, IocSParm, parm, sizeof parm, sizeof parm);
+        parm[4] = uint32_t((value + (1 << 15)) >> 16);
+        if (parm[4]) (void)ioctl(s, IocSParm, parm, sizeof parm, sizeof parm);
+        [[fallthrough]];
     }
-    if (s->encProfile >= 0) setEncoderCtrl(s, hevcSession(s) ? CidHevcProfile : CidH264Profile, uint32_t(s->encProfile));
-    if (s->encLevel >= 0) setEncoderCtrl(s, hevcSession(s) ? CidHevcLevel : CidH264Level, uint32_t(s->encLevel));
-    setEncoderCtrl(s, CidBFrames, 0);   // emitEncoded() emits invalid DTS (no frame reordering)
-    if (s->encBitrate) setEncoderCtrl(s, CidBitrate, s->encBitrate);
-    if (s->encGopSize) setEncoderCtrl(s, CidGopSize, s->encGopSize);
+    case PropMaxKeyFrameInterval: case PropMaxKeyFrameIntervalDuration: case PropAllowTemporalCompression:
+        setEncoderCtrl(s, CidGopSize, encoderGop(s));
+        break;
+    case PropMinAllowedFrameQP: case PropMaxAllowedFrameQP: {
+        const int64_t qp = value >> 16 < 1 ? 1 : value >> 16 > 51 ? 51 : value >> 16;
+        setEncoderCtrl(s, property == PropMinAllowedFrameQP ? (hevc ? CidHevcMinQp : CidH264MinQp) : hevc ? CidHevcMaxQp : CidH264MaxQp, uint32_t(qp));
+        break;
+    }
+    case PropSpeedOverQuality: setEncoderCtrl(s, IrisCidSpeedOverQuality, value != 0); break;
+    case PropProfileLevel:
+        setEncoderCtrl(s, hevc ? CidHevcProfile : CidH264Profile, uint32_t(s->encProfile));
+        if (s->encLevel >= 0) setEncoderCtrl(s, hevc ? CidHevcLevel : CidH264Level, uint32_t(s->encLevel));
+        break;
+    case PropH264EntropyMode: if (!hevc) setEncoderCtrl(s, CidH264EntropyMode, value != 0); break;   // CAVLC 0, CABAC 1
+    default: break;
+    }
 }
 
-void setEncoderProperty(Session *s, const uint8_t *m, uint32_t n) {
-    if (!s || !s->encoder) return;
-    Param key, val;
-    char name[96] = "";
-    if (!param(m, n, cc(",key"), key) || !plistString(key.value, key.size, name, sizeof name)) return;
-    if (!param(m, n, cc(",val"), val)) return;
-    int64_t iv = 0;
-    if (!strcmp(name, "AverageBitRate") && plistInt(val.value, val.size, iv) && iv > 0) {
-        s->encBitrate = iv > 245000000 ? 245000000u : uint32_t(iv);
-        if (s->open) setEncoderCtrl(s, CidBitrate, s->encBitrate);
-    } else if (!strcmp(name, "MaxKeyFrameInterval") && plistInt(val.value, val.size, iv) && iv > 0) {
-        s->encGopSize = iv > 0x7fffffff ? 0x7fffffffu : uint32_t(iv);
-        if (s->open) setEncoderCtrl(s, CidGopSize, s->encGopSize);
-    } else if (!strcmp(name, "ExpectedFrameRate") && plistInt(val.value, val.size, iv) && iv > 0) {
-        s->encFrameRate = iv > 240 ? 240u : uint32_t(iv);
-    } else if (!strcmp(name, "AllowFrameReordering") && plistInt(val.value, val.size, iv)) {
-        // emitEncoded() always sends invalid DTS (no reordering); force B-frames off even when requested.
-        (void)iv;
-        s->encAllowBFrames = 0;
-        if (s->open && !s->outputStreaming && !s->captureStreaming) setEncoderCtrl(s, CidBFrames, 0);
-    } else if (!strcmp(name, "ProfileLevel")) {
-        char prof[64] = "";
-        if (plistString(val.value, val.size, prof, sizeof prof)) {
-            if (!hevcSession(s)) {
-                if (!strncmp(prof, "H264_Baseline", 13)) s->encProfile = 0;
-                else if (!strncmp(prof, "H264_Main", 9)) s->encProfile = 2;
-                else if (!strncmp(prof, "H264_High", 9)) s->encProfile = 4;
-            } else if (!strncmp(prof, "HEVC_Main10", 11) || !strncmp(prof, "HEVC_Main", 9)) {
-                // Clamp HEVC_Main10 to HEVC_Main (0) until 10-bit P010 encoder input is wired,
-                // keeping hvcC (bit_depth=8), HFI_COLOR_FMT_NV12, and feedFrame() consistent.
-                s->encProfile = 0;
-            }
-            if (s->open && !s->outputStreaming && !s->captureStreaming && s->encProfile >= 0)
-                setEncoderCtrl(s, hevcSession(s) ? CidHevcProfile : CidH264Profile, uint32_t(s->encProfile));
-        }
+void applyEncoderControls(Session *s) {
+    setEncoderCtrl(s, CidBFrames, 0);   // emitEncoded() emits invalid DTS (no frame reordering)
+    for (unsigned i = 0; i < PropCount; ++i) if (encSet(s, i)) pushEncoderProperty(s, i);
+}
+
+// A profile and level by name ("H264_High_4_1", "HEVC_Main_AutoLevel") as V4L2's values; no level (-1): the firmware's choice.
+bool profileLevel(const Session *s, const char *name, int32_t &profile, int32_t &level) {
+    static const struct { const char *name; bool hevc; int32_t profile; } profiles[] = {
+        {"H264_ConstrainedBaseline_", false, 1}, {"H264_Baseline_", false, 0}, {"H264_Main_", false, 2}, {"H264_ConstrainedHigh_", false, 17},
+        {"H264_High_", false, 4}, {"HEVC_Main_", true, 0},
+        {"HEVC_Main10_", true, 0},   // 8 bits until the raw input is 10-bit
+    };
+    static const char *const h264Levels[] = {"1_0", "1B", "1_1", "1_2", "1_3", "2_0", "2_1", "2_2", "3_0", "3_1", "3_2", "4_0", "4_1",
+                                             "4_2", "5_0", "5_1", "5_2", "6_0"};
+    for (const auto &p : profiles) {
+        const size_t length = strlen(p.name);
+        if (p.hevc != hevcSession(s) || strncmp(name, p.name, length)) continue;
+        profile = p.profile;
+        level = -1;
+        if (!strcmp(name + length, "AutoLevel")) return true;
+        if (!p.hevc)
+            for (unsigned i = 0; i < sizeof h264Levels / sizeof h264Levels[0]; ++i)
+                if (!strcmp(name + length, h264Levels[i])) { level = int32_t(i); return true; }
+        return false;
     }
+    return false;
+}
+
+// A property's value from the plist node at `off` of (p, n).
+int setEncoderProperty(Session *s, const char *name, const uint8_t *p, uint32_t n, uint64_t off) {
+    unsigned property = 0;
+    while (property < PropCount && strcmp(EncoderProperties[property].name, name)) ++property;
+    if (property == PropCount) return -12900;   // kVTPropertyNotSupportedErr
+    char text[sizeof s->encProfileName];
+    int64_t value = 0;
+    if (property == PropProfileLevel) {
+        int32_t profile, level;
+        if (!plistNodeString(p, n, off, text, sizeof text) || !profileLevel(s, text, profile, level)) return -12902;
+        s->encProfile = profile;
+        s->encLevel = level;
+        strlcpy(s->encProfileName, text, sizeof s->encProfileName);
+    } else if (property == PropH264EntropyMode) {
+        if (!plistNodeString(p, n, off, text, sizeof text)) return -12902;
+        value = strcmp(text, "CAVLC") ? 1 << 16 : 0;
+    } else if (!plistNodeFixed(p, n, off, value) || value < 0) {
+        // One of those without effect may be of any type.
+        if (property <= PropH264EntropyMode) return -12902;
+        value = 0;
+    }
+    s->encValue[property] = value;
+    s->encSet |= 1u << property;
+    if (s->open) pushEncoderProperty(s, property);
+    return 0;
+}
+
+// eset: one property by ,key and ,val; a value left out gives the property's default back.
+int setEncoderProperty(Session *s, const uint8_t *m, uint32_t n) {
+    Param key, val;
+    char name[64] = "";
+    uint64_t off;
+    if (!param(m, n, cc(",key"), key) || !plistString(key.value, key.size, name, sizeof name)) return -12902;
+    if (!param(m, n, cc(",val"), val)) {
+        for (unsigned i = 0; i < PropCount; ++i) if (!strcmp(EncoderProperties[i].name, name)) s->encSet &= ~(1u << i);
+        return 0;
+    }
+    return plistTop(val.value, val.size, off) ? setEncoderProperty(s, name, val.value, val.size, off) : -12902;
+}
+
+// emul: a dictionary of them (,pro), the first error answered.
+int setEncoderProperties(Session *s, const uint8_t *m, uint32_t n) {
+    Param pro;
+    int error = 0;
+    if (!param(m, n, cc(",pro"), pro)) return -12902;
+    plistEachEntry(pro.value, pro.size, [&](const char *name, uint64_t off) {
+        const int e = setEncoderProperty(s, name, pro.value, pro.size, off);
+        if (e) trace("encoder property %s: %d", name, e);
+        if (!error) error = e;
+    });
+    return error;
+}
+
+// ecop: a property's value, the device's own where the client set none; -1: none to give.
+int encoderProperty(const Session *s, const char *name, Plist &p) {
+    unsigned property = 0;
+    while (property < PropCount && strcmp(EncoderProperties[property].name, name)) ++property;
+    if (property == PropCount) return -1;
+    if (!encSet(s, property)) switch (property) {
+    case PropAverageBitRate: return p.integer(DefaultBitRate);
+    case PropExpectedFrameRate: return p.integer(30);
+    case PropMaxKeyFrameInterval: return p.integer(DefaultGop + 1);
+    case PropAllowFrameReordering: case PropAllowOpenGOP: case PropSpeedOverQuality: return p.boolean(false);
+    case PropAllowTemporalCompression: return p.boolean(true);
+    case PropProfileLevel: return p.string(hevcSession(s) ? "HEVC_Main_AutoLevel" : "H264_High_AutoLevel");
+    case PropH264EntropyMode: return hevcSession(s) ? -1 : p.string("CABAC");
+    default: return -1;
+    }
+    if (property == PropProfileLevel) return p.string(s->encProfileName);
+    if (property == PropH264EntropyMode) return p.string(s->encValue[property] ? "CABAC" : "CAVLC");
+    return EncoderProperties[property].type == 'b' ? p.boolean(s->encValue[property] != 0) : p.fixed16(uint64_t(s->encValue[property]));
 }
 #endif
 constexpr uint32_t MaxGuestMessage = 16384;
@@ -2085,9 +2219,74 @@ void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint3
 
 #ifdef QCOM_IRIS_ENABLE_ENCODER
 void retireFrame(Session *s, Session::Frame *f);
+
+// Both queues set up and streaming, for the first frame's pixel format: the client's properties come between esta and then, and
+// the device takes the profile, the frame rate and the color description only before its queues stream. 0 or the device's errno.
+int startEncoderQueues(Session *s, uint32_t format) {
+    const uint32_t width = s->width, height = s->height;
+    V4l2Format f = {};
+    f.type = TypeOutputMplane;
+    f.width = width;
+    f.height = height;
+    f.pixelformat = cc("21VN");   // V4L2_PIX_FMT_NV12
+    f.num_planes = 1;
+    f.quantization = format == cc("420f") ? QuantizationFullRange : QuantizationLimRange;
+    int r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
+    if (r) { failed(92, r); return r; }
+    s->encStride = f.planes[0].bytesperline;
+    s->encScanline = f.height;
+    s->encFullRange = format == cc("420f");
+    applyEncoderControls(s);
+    uint32_t request[5] = {OutputBuffers, TypeOutputMplane, MemoryUserPtr, 0, 0};
+    r = ioctl(s, IocReqbufs, request, sizeof request, sizeof request);
+    if (r || request[0] < OutputBuffers) { failed(93, r ? r : int32_t(request[0])); return r ? r : 12; }
+    for (unsigned i = 0; i < OutputBuffers; ++i)
+        if (!mapBuffer(s, TypeOutputMplane, i, s->output[i])) return 12;
+    uint32_t captures[5] = {6, TypeCaptureMplane, MemoryUserPtr, 0, 0};
+    r = ioctl(s, IocReqbufs, captures, sizeof captures, sizeof captures);
+    if (r || !captures[0]) { failed(94, r); return r ? r : 12; }
+    s->captureCount = captures[0] < MaxCaptureBuffers ? captures[0] : MaxCaptureBuffers;
+    for (unsigned i = 0; i < s->captureCount; ++i) {
+        if (!mapBuffer(s, TypeCaptureMplane, i, s->capture[i])) return 12;
+        requeueCapture(s, i);
+    }
+    uint32_t type = TypeOutputMplane;
+    r = ioctl(s, IocStreamon, &type, 4, 0);
+    if (r) { failed(95, r); return r; }
+    s->outputStreaming = true;
+    type = TypeCaptureMplane;
+    r = ioctl(s, IocStreamon, &type, 4, 0);
+    if (r) { failed(96, r); return r; }
+    s->captureStreaming = true;
+    trace("encoder %u streams: %c%c%c%c, properties %#x", s->v4l2, format >> 24, format >> 16, format >> 8, format, s->encSet);
+    return 0;
+}
+
+// The session codes nothing more: every frame it holds handed over failed, and queueEncodeFrame refuses the next. The lock held.
+void failEncoder(Session *s) {
+    s->encFailed = true;
+    while (s->frameTail != s->frameHead) {
+        const Session::Frame f = s->frames[s->frameTail++ % 64];
+        if (f.frame == INT64_MIN) continue;
+        IOLockUnlock(s->lock);
+        emitEncoded(s, f, nullptr, 0, false, -12912);   // kVTVideoEncoderMalfunctionErr
+        IOLockLock(s->lock);
+    }
+}
 #endif
 // The oldest frame not yet fed, into a free OUTPUT buffer as tightly packed NV12 (the lock held, released for the copy).
 bool feedFrame(Session *s) {
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    if (!s->outputStreaming) {
+        if (s->encFailed || s->frameHead == s->frameTail) return false;
+        const uint32_t format = s->frames[s->frameTail % 64].view.format;
+        IOLockUnlock(s->lock);
+        const int r = startEncoderQueues(s, format);
+        IOLockLock(s->lock);
+        if (r) failEncoder(s);
+        return true;
+    }
+#endif
     unsigned index = OutputBuffers;
     for (unsigned i = 0; i < OutputBuffers; ++i) if (!s->output[i].queued) { index = i; break; }
     if (index == OutputBuffers) return false;
@@ -2379,12 +2578,26 @@ void encoderWorkerMain(void *argument, wait_result_t) {
         } else if (e.kind == MediaEvtDqbuf && e.type == TypeCaptureMplane && e.index < s->captureCount) {
             s->capture[e.index].queued = false;
             if (e.bytesused && !(e.flags & BufFlagError)) handleCoded(s, e.index, e.bytesused, e.flags, e.sec);
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+            else if (e.flags & BufFlagError) {   // coded into nothing: the client waits for it no more
+                IOLockLock(s->lock);
+                Session::Frame *f = findFrame(s, e.sec);
+                const Session::Frame gone = f ? *f : Session::Frame();
+                IOLockUnlock(s->lock);
+                if (f) { emitEncoded(s, gone, nullptr, 0, false, -12912); retireFrame(s, f); }
+            }
+#endif
             if (e.flags & BufFlagLast) endEncodeDrain(s);
             requeueCapture(s, e.index);
         } else if (e.kind == MediaEvtEvent && e.type == EventEos) {
             endEncodeDrain(s);
         } else if (e.kind == MediaEvtError) {
             failed(89, 0);
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+            IOLockLock(s->lock);
+            failEncoder(s);
+            IOLockUnlock(s->lock);
+#endif
         }
     }
     s->workerRunning = false;
@@ -2419,7 +2632,7 @@ void encoderPixelBufferAttributes(Session *s) {
     delete p;
 }
 
-// esta: the encoder's iris media session, both queues streaming.
+// esta: the encoder's iris media session, its queues started by the worker at the first frame (startEncoderQueues).
 int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     if (!VtEncoder) return -12906;
     Param size;
@@ -2431,15 +2644,12 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     s->height = height;
     s->spsSize = s->ppsSize = s->vpsSize = 0;
     s->describedToGuest = false;
-    s->frameHead = s->frameTail = 0;
     s->device = encoderDevice();
     if (s->device == ~0u) return -12908;
     int r = iris_media_open(s->device, &s->v4l2);
-    if (r) { failed(90, r); return -12911; }
+    if (r) { failed(90, r); return -12915; }   // kVTVideoEncoderNotAvailableNowErr
     s->open = true;
-#ifdef QCOM_IRIS_ENABLE_ENCODER
     auto refuse = [s](int error) { closeDevice(s); return error; };
-#endif
     registerSession(s);
     s->fast = true;
     uint32_t subscription[8] = {EventEos, 0, 0, 0, 0, 0, 0, 0};
@@ -2450,83 +2660,11 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     f.height = height;
     f.pixelformat = hevcSession(s) ? cc("CVEH") : cc("462H");
     f.num_planes = 1;
-    f.planes[0].sizeimage = width * height / 2 + 65536;
     r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
-#ifdef QCOM_IRIS_ENABLE_ENCODER
-    if (r) { failed(91, r); return refuse(-12911); }
-#else
-    if (r) { failed(91, r); return -12911; }
-#endif
-    f = {};
-    f.type = TypeOutputMplane;
-    f.width = width;
-    f.height = height;
-    f.pixelformat = cc("21VN");   // V4L2_PIX_FMT_NV12
-    f.num_planes = 1;
-    f.planes[0].bytesperline = width;
-    f.planes[0].sizeimage = width * height * 3 / 2;
-#ifdef QCOM_IRIS_ENABLE_ENCODER
-    f.quantization = QuantizationLimRange;   // default '420v' limited range; reconfigured if '420f' arrives
-#endif
-    r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
-#ifdef QCOM_IRIS_ENABLE_ENCODER
-    if (r) { failed(92, r); return refuse(-12911); }
-    s->encStride = f.planes[0].bytesperline ? f.planes[0].bytesperline : width;
-    s->encScanline = f.height ? f.height : height;
-    s->encFullRange = 0;
-    applyEncoderControls(s);
-#else
-    if (r) { failed(92, r); return -12911; }
-#endif
-    uint32_t request[5] = {OutputBuffers, TypeOutputMplane, MemoryUserPtr, 0, 0};
-    r = ioctl(s, IocReqbufs, request, sizeof request, sizeof request);
-#ifdef QCOM_IRIS_ENABLE_ENCODER
-    if (r || request[0] < OutputBuffers) { failed(93, r ? r : int32_t(request[0])); return refuse(-12904); }
-    for (unsigned i = 0; i < OutputBuffers; ++i)
-        if (!mapBuffer(s, TypeOutputMplane, i, s->output[i])) return refuse(-12904);
-    uint32_t captures[5] = {6, TypeCaptureMplane, MemoryUserPtr, 0, 0};
-    r = ioctl(s, IocReqbufs, captures, sizeof captures, sizeof captures);
-    if (r || !captures[0]) { failed(94, r); return refuse(-12904); }
-    s->captureCount = captures[0] < MaxCaptureBuffers ? captures[0] : MaxCaptureBuffers;
-    for (unsigned i = 0; i < s->captureCount; ++i) {
-        if (!mapBuffer(s, TypeCaptureMplane, i, s->capture[i])) return refuse(-12904);
-        requeueCapture(s, i);
-    }
-    uint32_t type = TypeOutputMplane;
-    r = ioctl(s, IocStreamon, &type, 4, 0);
-    if (r) { failed(95, r); return refuse(-12911); }
-    s->outputStreaming = true;
-    type = TypeCaptureMplane;
-    r = ioctl(s, IocStreamon, &type, 4, 0);
-    if (r) { failed(96, r); return refuse(-12911); }
-    s->captureStreaming = true;
+    if (r) { failed(91, r); return refuse(-12912); }
     s->stopping = false;
     s->workerRunning = true;
     if (kernel_thread_start(encoderWorkerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return refuse(-12904); }
-#else
-    if (r || request[0] < OutputBuffers) { failed(93, r ? r : int32_t(request[0])); return -12904; }
-    for (unsigned i = 0; i < OutputBuffers; ++i)
-        if (!mapBuffer(s, TypeOutputMplane, i, s->output[i])) return -12904;
-    uint32_t captures[5] = {6, TypeCaptureMplane, MemoryUserPtr, 0, 0};
-    r = ioctl(s, IocReqbufs, captures, sizeof captures, sizeof captures);
-    if (r || !captures[0]) { failed(94, r); return -12904; }
-    s->captureCount = captures[0] < MaxCaptureBuffers ? captures[0] : MaxCaptureBuffers;
-    for (unsigned i = 0; i < s->captureCount; ++i) {
-        if (!mapBuffer(s, TypeCaptureMplane, i, s->capture[i])) return -12904;
-        requeueCapture(s, i);
-    }
-    uint32_t type = TypeOutputMplane;
-    r = ioctl(s, IocStreamon, &type, 4, 0);
-    if (r) { failed(95, r); return -12911; }
-    s->outputStreaming = true;
-    type = TypeCaptureMplane;
-    r = ioctl(s, IocStreamon, &type, 4, 0);
-    if (r) { failed(96, r); return -12911; }
-    s->captureStreaming = true;
-    s->stopping = false;
-    s->workerRunning = true;
-    if (kernel_thread_start(encoderWorkerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return -12904; }
-#endif
     thread_deallocate(s->worker);
     encoderPixelBufferAttributes(s);
     trace("encoder session %u %ux%u %c%c%c%c", s->v4l2, width, height, s->codec >> 24, s->codec >> 16, s->codec >> 8, s->codec);
@@ -2538,11 +2676,12 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     if (!VtEncoder) return -12903;
     int64_t frame = 0;
     Param pts, duration, uuid;
-    if (!s->outputStreaming || !surfaceCount || !paramS64(m, n, cc(",frm"), frame) || !param(m, n, cc(",pts"), pts) || pts.size < 24 ||
+    if (!s->workerRunning || !surfaceCount || !paramS64(m, n, cc(",frm"), frame) || !param(m, n, cc(",pts"), pts) || pts.size < 24 ||
         !param(m, n, cc(",uui"), uuid) || uuid.size < 16) return -12902;
     SurfaceView view;
     bool surface = false;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
+    if (s->encFailed) return -12912;
     bool releaseAfterFeed = false;
     IOLockLock(s->surfaceLock);
     for (unsigned i = 0; i < s->knownCount && !surface; ++i) {
@@ -2602,7 +2741,11 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     }
     bool forceKey = false;
     Param props;
-    if (param(m, n, cc(",prp"), props)) (void)plistDictBool(props.value, props.size, "ForceKeyFrame", forceKey);
+    if (param(m, n, cc(",fpr"), props))
+        plistEachEntry(props.value, props.size, [&](const char *name, uint64_t off) {
+            int64_t value;
+            if (!strcmp(name, "EncoderForceKeyframe") && plistNodeFixed(props.value, props.size, off, value)) forceKey = value != 0;   // kVTEncodeFrameOptionKey_ForceKeyFrame
+        });
     IOLockLock(s->lock);
     if (s->frameHead - s->frameTail >= 64) {
         IOLockUnlock(s->lock);
@@ -2720,6 +2863,9 @@ void teardown(Session *s) {
     s->steps = 0;
     s->skipLogged = false;
     s->frameHead = s->frameTail = 0;
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    s->encFailed = false;
+#endif
     s->finishWanted = s->draining = false;
     if (s->surfaces) {
         IOLockLock(s->surfaceLock);
@@ -2733,22 +2879,58 @@ void teardown(Session *s) {
 
 // dsup/esup: the properties the codec has, by name, each {PropertyType, ReadWriteStatus} (as macOS's host lists its
 // hardware codecs'). VideoToolbox answers a property missing here itself (kVTPropertyNotSupportedErr) and sends no dcop/ecop
-// or dset/eset for it: only that the codec runs on hardware, which dcop/ecop answer, is listed.
+// or dset/eset for it: that the codec runs on hardware, which dcop/ecop answer, and the encoder's (EncoderProperties).
 void supportedProperties(Client *c, const Header &h) {
     Plist *p = new Plist();
-    uint8_t buffer[384];
-    if (!p) return;
-    const int typeKeys[2] = {p->string("PropertyType"), p->string("ReadWriteStatus")};
-    const int typeValues[2] = {p->string("Boolean"), p->string("ReadOnly")};
-    const int names[1] = {p->string(h.type == cc("dsup") ? "UsingHardwareAcceleratedVideoDecoder" : "UsingHardwareAcceleratedVideoEncoder")};
-    const int values[1] = {p->dict(typeKeys, typeValues, 2)};
-    const int supported = p->dict(names, values, 1);
-    Writer w(buffer, sizeof buffer);
-    w.header(h.type, FlagReply, h.uuid, h.request);
-    w.s32(cc(",err"), 0);
-    w.plist(cc(",sup"), *p, supported);
-    sendToGuest(c, w, buffer);
+    constexpr uint32_t Capacity = 8192;
+    uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(Capacity));
+    if (p && buffer) {
+        const int typeKeys[3] = {p->string("PropertyType"), p->string("ReadWriteStatus"), p->string("SupportedValueList")};
+        const int boolean = p->string("Boolean"), readOnly = p->string("ReadOnly");
+        int names[40], values[40];
+        uint32_t count = 0;
+        const int hardware[2] = {boolean, readOnly};
+        names[count] = p->string(h.type == cc("dsup") ? "UsingHardwareAcceleratedVideoDecoder" : "UsingHardwareAcceleratedVideoEncoder");
+        values[count++] = p->dict(typeKeys, hardware, 2);
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+        const Session *s = h.type == cc("esup") ? findSession(c, h.uuid) : nullptr;
+        if (s && s->encoder) {
+            const int readWrite = p->string("ReadWrite"), number = p->string("Number"), enumeration = p->string("Enumeration");
+            const int numberValues[2] = {number, readWrite}, booleanValues[2] = {boolean, readWrite};
+            const int numbers = p->dict(typeKeys, numberValues, 2), booleans = p->dict(typeKeys, booleanValues, 2);
+            auto enumerated = [&](const char *const *list, unsigned n) {
+                int items[40];
+                for (unsigned i = 0; i < n; ++i) items[i] = p->string(list[i]);
+                const int v[3] = {enumeration, readWrite, p->array(items, n)};
+                return p->dict(typeKeys, v, 3);
+            };
+            static const char *const h264[] = {   // the kVTProfileLevel_H264_ constants of these profiles
+                "H264_Baseline_1_3", "H264_Baseline_3_0", "H264_Baseline_3_1", "H264_Baseline_3_2", "H264_Baseline_4_0", "H264_Baseline_4_1",
+                "H264_Baseline_4_2", "H264_Baseline_5_0", "H264_Baseline_5_1", "H264_Baseline_5_2", "H264_Baseline_AutoLevel",
+                "H264_ConstrainedBaseline_AutoLevel", "H264_Main_3_0", "H264_Main_3_1", "H264_Main_3_2", "H264_Main_4_0", "H264_Main_4_1",
+                "H264_Main_4_2", "H264_Main_5_0", "H264_Main_5_1", "H264_Main_5_2", "H264_Main_AutoLevel", "H264_High_3_0", "H264_High_3_1",
+                "H264_High_3_2", "H264_High_4_0", "H264_High_4_1", "H264_High_4_2", "H264_High_5_0", "H264_High_5_1", "H264_High_5_2",
+                "H264_High_AutoLevel", "H264_ConstrainedHigh_AutoLevel"};
+            static const char *const hevc[] = {"HEVC_Main_AutoLevel"};
+            static const char *const entropy[] = {"CAVLC", "CABAC"};
+            for (unsigned i = 0; i < PropCount; ++i) {
+                if (i == PropH264EntropyMode && hevcSession(s)) continue;
+                names[count] = p->string(EncoderProperties[i].name);
+                values[count++] = i == PropProfileLevel ? (hevcSession(s) ? enumerated(hevc, sizeof hevc / sizeof hevc[0]) : enumerated(h264, sizeof h264 / sizeof h264[0]))
+                                  : i == PropH264EntropyMode ? enumerated(entropy, 2)
+                                  : EncoderProperties[i].type == 'b' ? booleans : numbers;
+            }
+        }
+#endif
+        const int supported = p->dict(names, values, count);
+        Writer w(buffer, Capacity);
+        w.header(h.type, FlagReply, h.uuid, h.request);
+        w.s32(cc(",err"), 0);
+        w.plist(cc(",sup"), *p, supported);
+        sendToGuest(c, w, buffer);
+    }
     delete p;
+    if (buffer) IOFree(buffer, Capacity);
 }
 
 bool hevcOffered() {
@@ -3586,13 +3768,9 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
     case cc("encs"): encoderList(c, h); break;
     case cc("+enc"): createDecoder(c, h, m, n); break;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
-    case cc("eset"):
-        setEncoderProperty(s, m, n);
-        replyStatus(c, h, 0);
-        break;
-    case cc("emul"): case cc("epfr"):
-        replyStatus(c, h, 0);
-        break;
+    case cc("eset"): replyStatus(c, h, s && s->encoder ? setEncoderProperty(s, m, n) : -12903); break;
+    case cc("emul"): replyStatus(c, h, s && s->encoder ? setEncoderProperties(s, m, n) : -12903); break;
+    case cc("epfr"): replyStatus(c, h, 0); break;
 #else
     case cc("eset"): case cc("emul"): case cc("epfr"):
         replyStatus(c, h, 0);
@@ -3685,9 +3863,25 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
                 sendToGuest(c, w, buffer);
             }
             delete p;
-        } else {
-            replyStatus(c, h, -12900);
+            break;
         }
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+        if (h.type == cc("ecop") && s && s->encoder) {
+            Plist *p = new Plist();
+            uint8_t buffer[256];
+            const int value = p ? encoderProperty(s, name, *p) : -1;
+            if (value >= 0) {
+                Writer w(buffer, sizeof buffer);
+                w.header(h.type, FlagReply, h.uuid, h.request);
+                w.s32(cc(",err"), 0);
+                w.plist(cc(",val"), *p, value);
+                sendToGuest(c, w, buffer);
+            }
+            delete p;
+            if (value >= 0) break;
+        }
+#endif
+        replyStatus(c, h, -12900);
         break;
     }
     case cc("dfrm"): {
