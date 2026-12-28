@@ -39,10 +39,10 @@ enum : uint32_t {
     CidHevcBFrameQp = 0x00990b5c, CidHevcHierCodingType = 0x00990b5e, CidHevcHierCodingLayer = 0x00990b5f,
     CidHevcProfile = 0x00990b67, CidHevcLevel = 0x00990b68,
     CidPrependSpsPpsToIdr = 0x00990b84, CidFrameSkipMode = 0x00990b86,
-    QuantizationDefault = 0, QuantizationFullRange = 1, QuantizationLimRange = 2,
 #endif
     TypeCaptureMplane = 9, TypeOutputMplane = 10, MemoryUserPtr = 2,
     EventEos = 2, EventSourceChange = 5,
+    QuantizationDefault = 0, QuantizationFullRange = 1, QuantizationLimRange = 2,
     BufFlagKeyframe = 0x8, BufFlagError = 0x40, BufFlagLast = 0x00100000,
     CidMinBuffersForCapture = 0x00980927, CidDisplayDelay = 0x00990b8d, CidDisplayDelayEnable = 0x00990b8e,
     DecCmdStart = 0, DecCmdStop = 1,
@@ -673,6 +673,8 @@ int getFormat(Media *m, V4l2Format *f) {
     f->height = m->info.output_height;    /* the scanlines: the height aligned to 32, the chroma plane after them */
     f->pixelformat = tenBit(m) ? FourccP010 : FourccNv12;
     f->planes[0].bytesperline = tenBit(m) ? alignUp(m->info.output_width * 2, 256) : m->info.output_width;
+    /* color_info as iris_hfi_gen2_read_input_subcr_params reads it: bit 29 video_signal_type_present_flag, 25 the full range flag */
+    f->quantization = !(m->info.color_info & 0x20000000) ? QuantizationDefault : m->info.color_info & 0x2000000 ? QuantizationFullRange : QuantizationLimRange;
     f->planes[0].sizeimage = outputBytes(m);
     return 0;
 }

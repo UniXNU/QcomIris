@@ -116,6 +116,7 @@ enum : uint32_t {
     IocSubscribeEvent = 90, IocDecoderCmd = 96, IocEnumFramesizes = 74,
     TypeCaptureMplane = 9, TypeOutputMplane = 10, MemoryMmap = 1, MemoryUserPtr = 2,
     EventEos = 2, EventSourceChange = 5,
+    QuantizationDefault = 0, QuantizationFullRange = 1, QuantizationLimRange = 2,
     BufFlagLast = 0x00100000, BufFlagError = 0x40,
     CidMinBuffersForCapture = 0x00980927,
     CidDecDisplayDelay = 0x00990b8d, CidDecDisplayDelayEnable = 0x00990b8e,   // V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY(_ENABLE)
@@ -416,6 +417,7 @@ struct Session {
     // after): Dpba asks for ExtendedPixelsBottom up to the padded height.
     bool direct = false;
     uint32_t extendBottom = 0;   // the ExtendedPixelsBottom the last Dpba asked for
+    bool fullRange = false;      // the stream's samples are full range: 420f/xf20 asked for (the firmware tells, setUpCapture)
 
     IOLock *lock = nullptr;
     // Frames given (dfrm) and not yet in an OUTPUT buffer: Annex B, IOMalloc'd.
@@ -975,6 +977,11 @@ bool setUpCapture(Session *s) {
     s->captureHeight = f.height;
     s->captureStride = f.planes[0].bytesperline ? f.planes[0].bytesperline : f.width;
     s->captureP010 = f.pixelformat == cc("010P");   // V4L2_PIX_FMT_P010
+    const bool fullRange = f.quantization == QuantizationFullRange;
+    if (fullRange != s->fullRange) {
+        s->fullRange = fullRange;
+        pixelBufferAttributes(s);
+    }
     uint32_t control[2] = {CidMinBuffersForCapture, 0};
     unsigned count = ioctl(s, IocGCtrl, control, sizeof control, sizeof control) ? 8 : control[1] + 2;
     if (count > MaxCaptureBuffers) count = MaxCaptureBuffers;
@@ -1671,7 +1678,6 @@ enum : uint32_t {
     CidHevcMinQp = 0x00990b58, CidHevcMaxQp = 0x00990b59,
     CidHevcProfile = 0x00990b67, CidHevcLevel = 0x00990b68,
     CidPrependSpsPpsToIdr = 0x00990b84,
-    QuantizationDefault = 0, QuantizationFullRange = 1, QuantizationLimRange = 2,
 };
 
 bool hevcSession(const Session *s);
@@ -3176,9 +3182,9 @@ void pixelBufferAttributes(Session *s) {
     Plist *p = new Plist();
     uint8_t buffer[512];
     if (!p) return;
-    // '420v', or 'x420' for a 10-bit stream: the player of a 10-bit (HDR) video takes nothing else and drops 420v frames
+    // '420v', or 'x420' for a 10-bit stream ('420f', 'xf20' for a full-range one, as Apple's decoders give): the player of a 10-bit (HDR) video takes nothing else and drops 420v frames
     // unseen (the lock screen's aerials stayed black), so the device's 8 bits are widened into it (copyFrame).
-    const int format = p->integer(s->tenBit ? int64_t(cc("x420")) : 875704438);
+    const int format = p->integer(s->tenBit ? s->fullRange ? cc("xf20") : cc("x420") : s->fullRange ? cc("420f") : cc("420v"));
     // A 10-bit stream's surfaces as tall as the device's padded rows (P3): the reference decoder's P010 puts the chroma right after a luma
     // plane of the height aligned to 32 (2176 for 2160). The device's own number once its CAPTURE format is known
     // (setUpCapture sends Dpba again if it differs), this guess till then.
@@ -3496,6 +3502,7 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     if (kernel_thread_start(workerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return refuse(-12904); }
     thread_deallocate(s->worker);
     s->extendBottom = directLayout() ? ((s->height + 31) & ~31u) - s->height : 0;
+    s->fullRange = false;
     pixelBufferAttributes(s);
     IOLog("vt: session %u %ux%u %c%c%c%c\n", s->v4l2, s->width, s->height, d.codec >> 24, d.codec >> 16, d.codec >> 8, d.codec);
     return 0;
