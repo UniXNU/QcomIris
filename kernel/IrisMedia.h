@@ -17,6 +17,7 @@ enum : unsigned { IrisMediaDecoder = 0, IrisMediaDevices = 1 };
 enum : uint32_t {
     IrisCidSpeedOverQuality = 0x08000001,   /* the power save quality mode at any size */
     IrisCidColorDescription = 0x08000002,   /* H.273 codes, primaries << 16 | transfer << 8 | matrix, before the input streams */
+    IrisCidTimeDeltaRateControl = 0x08000003,   /* the bits a frame gets by the buffers' time stamps, in nanoseconds */
 };
 unsigned iris_media_devices(void);
 /* True once the VPU platform is ready. */

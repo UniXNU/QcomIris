@@ -499,6 +499,7 @@ struct Session {
 #ifdef QCOM_IRIS_ENABLE_ENCODER
         bool forceKey;
         bool releaseAfterFeed;
+        int64_t stamp;   // the presentation time in nanoseconds, as the device's rate control reads it; each above the last
 #endif
     } frames[64];
     unsigned frameHead = 0, frameTail = 0;
@@ -509,6 +510,7 @@ struct Session {
 #ifdef QCOM_IRIS_ENABLE_ENCODER
     uint32_t encStride = 0, encScanline = 0;
     uint32_t encFinishType = cc("ecfr");
+    int64_t encLastStamp = -1;
     int32_t encFullRange = -1;
     // The properties the client set (EncoderProperties, a bit and a value with 16 fraction bits each) and its profile and level.
     static constexpr unsigned EncoderPropertyMax = 32;
@@ -2298,6 +2300,8 @@ int startEncoderQueues(Session *s, uint32_t format) {
     s->encScanline = f.height;
     s->encFullRange = format == cc("420f");
     applyEncoderControls(s);
+    // A client that names no frame rate: the bits by the frames' times, Qualcomm's own default (TIME_DELTA_BASED_RC).
+    setEncoderCtrl(s, IrisCidTimeDeltaRateControl, !encSet(s, PropExpectedFrameRate));
     uint32_t request[5] = {OutputBuffers, TypeOutputMplane, MemoryUserPtr, 0, 0};
     r = ioctl(s, IocReqbufs, request, sizeof request, sizeof request);
     if (r || request[0] < OutputBuffers) { failed(93, r ? r : int32_t(request[0])); return r ? r : 12; }
@@ -2369,10 +2373,12 @@ bool feedFrame(Session *s) {
     f->fed = true;
     s->output[index].queued = true;
     const SurfaceView view = f->view;
-    const int64_t frame = f->frame;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
     const bool forceKey = f->forceKey;
     const bool releaseAfterFeed = f->releaseAfterFeed;
+    const int64_t stamp = f->stamp;
+#else
+    const int64_t stamp = f->frame;
 #endif
     IOLockUnlock(s->lock);
     Mapped &out = s->output[index];
@@ -2473,7 +2479,7 @@ bool feedFrame(Session *s) {
 #endif
     V4l2Buffer b = {};
     b.index = index; b.type = TypeOutputMplane;
-    b.sec = frame;
+    b.sec = stamp;
     b.plane.bytesused = need;
     const int r = queueBuffer(s, b, out);
     IOLockLock(s->lock);
@@ -2481,9 +2487,16 @@ bool feedFrame(Session *s) {
     return true;
 }
 
-Session::Frame *findFrame(Session *s, int64_t frame) {
-    for (unsigned i = s->frameTail; i != s->frameHead; ++i)
-        if (s->frames[i % 64].frame == frame) return &s->frames[i % 64];
+// The frame given with this time stamp, which the device hands back with what it coded.
+Session::Frame *findFrame(Session *s, int64_t stamp) {
+    for (unsigned i = s->frameTail; i != s->frameHead; ++i) {
+        Session::Frame &f = s->frames[i % 64];
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+        if (f.frame != INT64_MIN && f.stamp == stamp) return &f;
+#else
+        if (f.frame == stamp) return &f;
+#endif
+    }
     return nullptr;
 }
 
@@ -2732,6 +2745,14 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     return 0;
 }
 
+// A CMTime of a 'para' (big endian) in nanoseconds, -1 for one that is no time.
+int64_t timeNs(const uint8_t *time) {
+    const int64_t value = int64_t(be64(time));
+    const int32_t scale = int32_t(be32(time + 8));
+    if ((be32(time + 12) & 0x1d) != 1 || scale <= 0 || value < 0 || value / scale > INT64_MAX / 2000000000) return -1;   // valid, a number
+    return value / scale * 1000000000 + value % scale * 1000000000 / scale;
+}
+
 // efrm: the frame's IOSurface looked up on the guest's thread, the copy left to the worker.
 int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount) {
     if (!VtEncoder) return -12903;
@@ -2828,6 +2849,9 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     f.fed = false;
     f.forceKey = forceKey;
     f.releaseAfterFeed = releaseAfterFeed;
+    f.stamp = timeNs(pts.value);
+    if (f.stamp <= s->encLastStamp) f.stamp = s->encLastStamp + 1;
+    s->encLastStamp = f.stamp;
     IOLockUnlock(s->lock);
 #else
     IOLockLock(s->surfaceLock);
@@ -2925,6 +2949,7 @@ void teardown(Session *s) {
     s->skipLogged = false;
     s->frameHead = s->frameTail = 0;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
+    s->encLastStamp = -1;
     s->encFailed = false;
 #endif
     s->finishWanted = s->draining = false;

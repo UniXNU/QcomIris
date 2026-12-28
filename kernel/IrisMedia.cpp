@@ -545,6 +545,7 @@ bool encControlCap(const Media *m, uint32_t cid, enum qcom_iris_cap *cap) {
     case CidBFrames: *cap = QcomIrisCapBFrame; return true;
     case CidHeaderMode: *cap = QcomIrisCapHeaderMode; return true;
     case CidPrependSpsPpsToIdr: *cap = QcomIrisCapPrependSpsPpsToIdr; return true;
+    case IrisCidTimeDeltaRateControl: *cap = QcomIrisCapTimeDeltaBasedRc; return true;
     case CidH264Profile: if (m->codec != QcomIrisCodecH264) return false; *cap = QcomIrisCapProfileH264; return true;
     case CidH264Level: if (m->codec != QcomIrisCodecH264) return false; *cap = QcomIrisCapLevelH264; return true;
     case CidH264EntropyMode: if (m->codec != QcomIrisCodecH264) return false; *cap = QcomIrisCapEntropyMode; return true;
