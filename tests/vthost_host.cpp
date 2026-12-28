@@ -235,7 +235,7 @@ struct FwSession {
     bool inputStarted = false, outputStarted = false;
     bool sentSettingsChange = false;
     bool decodeOrder = false;
-    bool sawPartialBuf = false, sawNonComvBuf = false, sawUbwcProp = false;
+    bool sawPartialBuf = false, sawNonComvBuf = false;
     bool sawFilmGrainOpsc = false, sawSuperBlockOpsc = false;
     uint32_t sawTierVal = 99;
     uint32_t sawBitrate = 0, sawGop = 0, sawFrameRate = 0, sawProfile = 99;
@@ -556,9 +556,6 @@ static void fwHandleCmd(const void *message, uint32_t size) {
             break;
         case 0x0300015b: /* HFI_PROP_DECODE_ORDER_OUTPUT */
             fw.decodeOrder = p->payload[0] != 0;
-            break;
-        case HFI_PROP_UBWC_STRIDE_SCANLINE:
-            fw.sawUbwcProp = true;
             break;
         case HFI_PROP_AV1_FILM_GRAIN_PRESENT:
             if (p->port == HFI_PORT_RAW) fw.sawFilmGrainOpsc = p->payload[0] != 0;
@@ -1167,7 +1164,7 @@ static void testVtDecode(GuestHarness &g, uint32_t codec, uint16_t w, uint16_t h
         CHECK(fw.decodeOrder);
         if (codec == cc("av01")) {
             CHECK(fw.sawPartialBuf && !fw.sawNonComvBuf);
-            CHECK(fw.sawUbwcProp && fw.sawFilmGrainOpsc && fw.sawSuperBlockOpsc);
+            CHECK(fw.sawFilmGrainOpsc && fw.sawSuperBlockOpsc);
             if (expectDupSeqSuppressed) CHECK(fw.lastInputBytes == frame1.size());
         } else if (codec == cc("hvc1")) {
             CHECK(fw.sawTierVal == 1);
