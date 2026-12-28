@@ -73,7 +73,16 @@ struct V4l2Format {   /* struct v4l2_format with v4l2_pix_format_mplane */
 static_assert(sizeof(V4l2Format) == 208, "v4l2_format");
 
 constexpr unsigned MaxSessions = 8, MaxInputs = 8, MaxCaptures = 32, RingSize = 256;
-constexpr uint32_t MinWidth = 96, MinHeight = 96, MaxWidth = 8192, MaxHeight = 4352;   /* platform_inst_cap_sm8550 */
+/* FRAME_WIDTH, FRAME_HEIGHT and MBPF of instance_cap_data_kalama (msm_vidc_kalama.c): the least and largest side, either way up, and
+ * the 16x16 macroblocks of a frame. */
+struct FrameLimits { uint32_t min, max, macroblocks; };
+constexpr FrameLimits frameLimits(uint32_t pixelformat, bool encoder) {
+    if (encoder) return {pixelformat == FourccHevc ? 96u : 128u, 8192, 138240};
+    return pixelformat == FourccVp9 ? FrameLimits{96, 4096, 36864} : FrameLimits{96, 8192, 138240};
+}
+bool frameFits(const FrameLimits &l, uint32_t width, uint32_t height) {
+    return width >= l.min && height >= l.min && width <= l.max && height <= l.max && ((width + 15) / 16) * ((height + 15) / 16) <= l.macroblocks;
+}
 
 struct Slot {
     QcomIrisBuffer map;          /* the VPU's mapping of the client's memory */
@@ -379,7 +388,8 @@ void encUpdateSizes(Media *m) {
     m->outSize = alignUp(qcom_iris_buffer_size(&q, QcomIrisBufOutput), 4096);
 }
 int encSetFormat(Media *m, V4l2Format *f) {
-    if (f->width < MinWidth || f->height < MinHeight || f->width > MaxWidth || f->height > MaxHeight) return Einval;
+    const uint32_t coded = f->type == TypeCaptureMplane ? f->pixelformat : m->codec == QcomIrisCodecH264 && m->codecSet ? FourccH264 : FourccHevc;
+    if (!frameFits(frameLimits(coded, true), f->width, f->height)) return Einval;
     if ((f->width & 1) || (f->height & 1)) return Einval;
     if (f->type == TypeCaptureMplane) {
         if (m->outputOn || m->inputOn) return Ebusy;
@@ -613,8 +623,9 @@ int encEnumFramesizes(uint32_t *sizes) {
     if (sizes[0]) return Einval;
     if (sizes[1] != FourccH264 && sizes[1] != FourccHevc && sizes[1] != FourccNv12 && sizes[1] != FourccP010) return Einval;
     sizes[2] = FrmsizeStepwise;
-    sizes[3] = MinWidth; sizes[4] = MaxWidth; sizes[5] = 2;
-    sizes[6] = MinHeight; sizes[7] = MaxHeight; sizes[8] = 2;
+    const FrameLimits l = frameLimits(sizes[1], true);
+    sizes[3] = sizes[6] = l.min; sizes[4] = sizes[7] = l.max; sizes[5] = sizes[8] = 2;
+    sizes[9] = l.macroblocks;
     return 0;
 }
 #endif
@@ -628,7 +639,7 @@ int setFormat(Media *m, V4l2Format *f) {
     else if (f->pixelformat == FourccVp9) m->codec = QcomIrisCodecVp9;
     else if (f->pixelformat == FourccAv1) m->codec = QcomIrisCodecAv1;
     else return Einval;
-    if (f->width < MinWidth || f->height < MinHeight || f->width > MaxWidth || f->height > MaxHeight) return Einval;
+    if (!frameFits(frameLimits(f->pixelformat, false), f->width, f->height)) return Einval;
     m->codecSet = true;
     m->width = f->width;
     m->height = f->height;
@@ -765,8 +776,9 @@ int enumFramesizes(uint32_t *sizes) {   /* struct v4l2_frmsizeenum: index, pixel
     if (sizes[0]) return Einval;
     if (sizes[1] != FourccH264 && sizes[1] != FourccHevc && sizes[1] != FourccVp9 && sizes[1] != FourccAv1) return Einval;
     sizes[2] = FrmsizeStepwise;
-    sizes[3] = MinWidth; sizes[4] = MaxWidth; sizes[5] = 1;
-    sizes[6] = MinHeight; sizes[7] = MaxHeight; sizes[8] = 1;
+    const FrameLimits l = frameLimits(sizes[1], false);
+    sizes[3] = sizes[6] = l.min; sizes[4] = sizes[7] = l.max; sizes[5] = sizes[8] = 1;
+    sizes[9] = l.macroblocks;   /* reserved in V4L2's: the most 16x16 macroblocks of a frame */
     return 0;
 }
 }   // namespace

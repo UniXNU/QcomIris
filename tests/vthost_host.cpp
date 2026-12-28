@@ -920,7 +920,7 @@ static void testDirectIrisEncoder() {
     CHECK(iris_media_open(IrisMediaEncoder, &sid) == 0 && sid);
     /* Enum framesizes for H264, HEVC, NV12; reject AV1 on encoder */
     uint32_t sz[11] = {0, 0x34363248};
-    CHECK(iris_media_ioctl(IrisMediaEncoder, sid, 74, sz, sizeof sz, sizeof sz) == 0 && sz[3] == 96 && sz[4] == 8192);
+    CHECK(iris_media_ioctl(IrisMediaEncoder, sid, 74, sz, sizeof sz, sizeof sz) == 0 && sz[3] == 128 && sz[4] == 8192);
     sz[1] = 0x43564548;
     CHECK(iris_media_ioctl(IrisMediaEncoder, sid, 74, sz, sizeof sz, sizeof sz) == 0);
     sz[1] = 0x31305641;

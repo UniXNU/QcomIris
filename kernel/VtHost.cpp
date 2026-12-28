@@ -3199,6 +3199,59 @@ void pixelBufferAttributes(Session *s) {
 
 // What the decoder is not given, so that VideoToolbox decodes it in software instead: a picture outside the coded sizes
 // the device reports (ENUM_FRAMESIZES; Qualcomm's start at 96x96), or a stream that is not 4:2:0, since the CAPTURE queue is
+// Whether an H.264 sequence parameter set (its NAL unit) says frame_mbs_only_flag 0: H.264 7.3.2.1.1. One cut short: no.
+bool h264Interlaced(const uint8_t *nal, uint32_t n) {
+    uint32_t at = 4 * 8;   // bits of the NAL unit past its header, profile_idc, the constraint flags and level_idc; emulation bytes skipped
+    uint32_t byte = 0, zeros = 0, read = 0;
+    bool over = false;
+    uint8_t current = 0;
+    auto bit = [&]() -> uint32_t {
+        if (!(read & 7)) {
+            if (byte < n && zeros >= 2 && nal[byte] == 3) { ++byte; zeros = 0; }
+            if (byte >= n) { over = true; return 0; }
+            current = nal[byte++];
+            zeros = current ? 0 : zeros + 1;
+        }
+        return current >> (7 - (read++ & 7)) & 1;
+    };
+    auto bits = [&](uint32_t count) { uint32_t v = 0; while (count--) v = v << 1 | bit(); return v; };
+    auto ue = [&]() -> uint32_t {
+        uint32_t leading = 0;
+        while (!over && leading < 32 && !bit()) ++leading;
+        return over || leading > 31 ? 0 : (1u << leading) - 1 + bits(leading);
+    };
+    while (at--) (void)bit();
+    if (over) return false;
+    const uint8_t profile = nal[1];
+    ue();                                                        // seq_parameter_set_id
+    if (profile == 100) {
+        if (ue() == 3) bit();                                    // chroma_format_idc, separate_colour_plane_flag
+        ue(); ue(); bit();                                       // bit_depth_luma_minus8, _chroma_minus8, qpprime_y_zero_transform_bypass_flag
+        if (bit())                                               // seq_scaling_matrix_present_flag
+            for (unsigned list = 0; list < 8 && !over; ++list) {
+                if (!bit()) continue;
+                uint32_t last = 8, following = 8;                // scaling_list()
+                for (unsigned i = 0, count = list < 6 ? 16 : 64; i < count && !over; ++i) {
+                    if (following) {
+                        const uint32_t code = ue();              // delta_scale, se(v)
+                        following = (last + (code & 1 ? (code + 1) / 2 : 0u - code / 2)) & 255;
+                    }
+                    last = following ? following : last;
+                }
+            }
+    }
+    ue();                                                        // log2_max_frame_num_minus4
+    const uint32_t order = ue();                                 // pic_order_cnt_type
+    if (order == 0) ue();
+    else if (order == 1) {
+        bit(); ue(); ue();                                       // delta_pic_order_always_zero_flag, the two offsets
+        for (uint32_t cycle = ue(); cycle-- && !over;) ue();
+    }
+    ue(); bit(); ue(); ue();                                     // max_num_ref_frames, gaps_allowed, the width and height in macroblocks
+    const uint32_t framesOnly = bit();
+    return !over && !framesOnly;
+}
+
 // NV12 alone (H.264 High 10, 4:2:2 and 4:4:4 profiles, which the codec fails frame by frame; HEVC by the hvcC's chroma format
 // and bit depths: Main 10 comes out as 8-bit NV12, which the 420v pixel buffers VideoToolbox is given want anyway).
 bool decodableFormat(const ImageDescription &d) {
@@ -3206,12 +3259,15 @@ bool decodableFormat(const ImageDescription &d) {
     if (find(d.extensions, d.extensionsSize, cc("avcC"), record)) {
         if (record.size < 4) return false;
         const uint8_t profile = record.body[1];
-        return profile == 66 || profile == 77 || profile == 100;   // Baseline, Main, High
+        if (profile != 66 && profile != 77 && profile != 100) return false;   // Baseline, Main, High
+        // Frames alone: the codec takes no field or MBAFF pictures (the settings change refuses them, iris_hfi_gen2_response.c).
+        const uint32_t n = record.size < 8 || !(record.body[5] & 0x1f) ? 0 : be16(record.body + 6);
+        return !n || record.size - 8 < n || !h264Interlaced(record.body + 8, n);
     }
     if (find(d.extensions, d.extensionsSize, cc("hvcC"), record)) {
         if (record.size < 23) return false;
         const uint8_t chroma = record.body[16] & 3, lumaDepth = (record.body[17] & 7) + 8, chromaDepth = (record.body[18] & 7) + 8;
-        return chroma == 1 && lumaDepth <= 10 && chromaDepth <= 10;
+        return chroma == 1 && lumaDepth == chromaDepth && (lumaDepth == 8 || lumaDepth == 10);   // the depths NV12 and P010 have
     }
     if (find(d.extensions, d.extensionsSize, cc("vpcC"), record)) {
         if (record.size < 12 || record.body[0] != 1) return false;
@@ -3235,7 +3291,8 @@ bool decodableSize(Session *s, uint32_t pixelformat) {
     const int r = ioctl(s, IocEnumFramesizes, sizes, sizeof sizes, sizeof sizes);
     if (r) return true;   // a device that does not say lets the codec decide
     const uint32_t minWidth = sizes[3], maxWidth = sizes[4], minHeight = sizes[6], maxHeight = sizes[7];
-    const bool fits = s->width >= minWidth && s->width <= maxWidth && s->height >= minHeight && s->height <= maxHeight;
+    const uint32_t macroblocks = ((s->width + 15) / 16) * ((s->height + 15) / 16), most = sizes[9];   // iris media's
+    const bool fits = s->width >= minWidth && s->width <= maxWidth && s->height >= minHeight && s->height <= maxHeight && (!most || macroblocks <= most);
     if (!fits) trace("%ux%u outside %u..%u x %u..%u", s->width, s->height, minWidth, maxWidth, minHeight, maxHeight);
     return fits;
 }
