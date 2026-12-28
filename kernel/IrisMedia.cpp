@@ -102,6 +102,8 @@ struct Media {
     uint32_t width, height, inSize;
     bool inputOn, outputOn, haveInfo, draining, sourceChange, eos;
     struct qcom_iris_stream_info info;
+    uint32_t captureNeed;     // a CAPTURE buffer's bytes while the queue streams: info is the next stream's after a source change
+    bool sourceChangeLast;    // the last buffer before the source change was handed over (V4L2_BUF_FLAG_LAST)
     uint32_t inCount, outCount;
     Slot in[MaxInputs], out[MaxCaptures];
 #ifdef QCOM_IRIS_ENABLE_ENCODER
@@ -276,7 +278,9 @@ void outputDone(void *, struct qcom_iris_session *is, const struct qcom_iris_fra
     if (f->last) flags |= BufFlagLast;
     if (dataSize) iris_media_stats[11] = iris_media_stats[11] + 1;
     if (f->error) iris_media_stats[12] = iris_media_stats[12] + 1;
-    if (f->last && m->draining) {
+    const bool sourceChange = is->sub_state & QcomIrisSubDrcLast;
+    if (sourceChange && !m->sourceChangeLast) { m->sourceChangeLast = true; flags |= BufFlagLast; }
+    if (f->last && m->draining && !sourceChange) {   /* a drain ends with a last buffer of its own, after the source change's */
         m->draining = false;
         m->eos = true;
     }
@@ -313,6 +317,14 @@ void opRelease(void *, void *handle) { QcomIrisDeviceReleaseInternal(handle); }
 bool opWait(void *, struct qcom_iris_session *is, unsigned ms) { return QcomIrisDeviceWait(is, ms) || is->responded; }
 void opSignal(void *, struct qcom_iris_session *is) { QcomIrisDeviceSignal(is); }
 
+bool encoding(const Media *m) {
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    return m->encoder;
+#else
+    (void)m;
+    return false;
+#endif
+}
 void unmapSlot(Slot &slot) {
     if (slot.mapped) QcomIrisDeviceRelease(&slot.map);
     slot = Slot();
@@ -718,6 +730,8 @@ int streamOn(Media *m, uint32_t type) {
     if (m->outputOn) return 0;
     if (const int e = qcom_iris_decoder_start_output(&m->iris, m->info.output_width, m->info.output_height)) return e < 0 ? -e : Eio;
     m->outputOn = true;
+    m->captureNeed = outputBytes(m);
+    m->sourceChangeLast = false;
     /* iris_vb2_start_streaming: the buffers queued before the port streamed go to the firmware now. */
     for (unsigned i = 0; i < m->outCount; ++i) {
         Slot &slot = m->out[i];
@@ -736,6 +750,7 @@ int streamOff(Media *m, uint32_t type) {
     const unsigned count = input ? m->inCount : m->outCount;
     for (unsigned i = 0; i < count; ++i) slots[i].queued = false;   /* the firmware gave every buffer of the port back */
     if (!input) m->draining = false;
+    if (!input && !encoding(m)) noteEvent(m, EvtEvent, IrisEventCaptureOff);
     return 0;
 }
 int decoderCommand(Media *m, const uint32_t *cmd) {
@@ -944,9 +959,9 @@ int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer, IOMemo
         const bool input = b->type == TypeOutputMplane;
         const unsigned count = input ? m->inCount : b->type == TypeCaptureMplane ? m->outCount : 0;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
-        const uint32_t need = input ? m->inSize : m->encoder ? m->outSize : m->haveInfo ? outputBytes(m) : 0;
+        const uint32_t need = input ? m->inSize : m->encoder ? m->outSize : m->outputOn ? m->captureNeed : m->haveInfo ? outputBytes(m) : 0;
 #else
-        const uint32_t need = input ? m->inSize : m->haveInfo ? outputBytes(m) : 0;
+        const uint32_t need = input ? m->inSize : m->outputOn ? m->captureNeed : m->haveInfo ? outputBytes(m) : 0;
 #endif
         if (b->index >= count || !need || b->plane.length < need || memory->getLength() < need) r = Einval;
         else {
@@ -972,6 +987,9 @@ int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer, IOMemo
                         else if ((cacheSync(memory, b->plane.bytesused), false)) r = Einval;
                         else if (qcom_iris_session_queue_input(&m->iris, b->index, address, need, 0, b->plane.bytesused, uint64_t(b->sec), 0)) r = Eio;
                         else { slot.queued = true; iris_media_stats[9] = iris_media_stats[9] + 1; }
+                    } else if (m->outputOn && !encoding(m) && (m->iris.sub_state & QcomIrisSubDrcLast) && !m->sourceChangeLast) {
+                        m->sourceChangeLast = true;   /* iris_vb2_buf_queue: no buffer was with the firmware to carry it */
+                        noteBuffer(m, TypeCaptureMplane, b->index, slot, 0, BufFlagLast, 0);
                     } else if (!m->outputOn || (m->iris.sub_state & QcomIrisSubOutputPause)) {
                         slot.queued = true;   /* held until the port streams or the decoder resumes */
                     } else if (qcom_iris_session_queue_output(&m->iris, b->index, address, need)) r = Eio;

@@ -19,6 +19,8 @@ enum : uint32_t {
     IrisCidColorDescription = 0x08000002,   /* H.273 codes, primaries << 16 | transfer << 8 | matrix, before the input streams */
     IrisCidTimeDeltaRateControl = 0x08000003,   /* the bits a frame gets by the buffers' time stamps, in nanoseconds */
 };
+/* An event beside V4L2's (V4L2_EVENT_PRIVATE_START): the decoder's CAPTURE queue is off, its last buffer event before this one. */
+enum : uint32_t { IrisEventCaptureOff = 0x08000000 };
 unsigned iris_media_devices(void);
 /* True once the VPU platform is ready. */
 bool iris_media_is_up(unsigned device);

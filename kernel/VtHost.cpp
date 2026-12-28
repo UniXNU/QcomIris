@@ -380,6 +380,7 @@ struct Event {
     int64_t sec;
 };
 
+enum : uint8_t { SourceSteady, SourceChanges, SourceChangeStops };
 struct Session {
     Session *next = nullptr;
     Client *client = nullptr;
@@ -417,6 +418,7 @@ struct Session {
     // after): Dpba asks for ExtendedPixelsBottom up to the padded height.
     bool direct = false;
     uint32_t extendBottom = 0;   // the ExtendedPixelsBottom the last Dpba asked for
+    uint8_t sourceChange = 0;    // one met while CAPTURE streams: SourceChanges till its last buffer, then SourceChangeStops till the queue is off
     bool fullRange = false;      // the stream's samples are full range: 420f/xf20 asked for (the firmware tells, setUpCapture)
 
     IOLock *lock = nullptr;
@@ -1531,6 +1533,28 @@ bool evictNow(Session *s) {
     return mach_absolute_time() >= s->evictDrainUntil;
 }
 
+// The device session closed as when evicted, a new one at the next sync sample.
+void letGo(Session *s) {
+    IOLockLock(s->lock);
+    s->evict = true;
+    IOLockUnlock(s->lock);
+}
+
+// CAPTURE set up again for the stream after a source change: the queue off, every buffer event of the old one taken.
+bool restartCapture(Session *s) {
+    s->sourceChange = SourceSteady;
+    s->captureStreaming = false;
+    uint32_t request[5] = {0, TypeCaptureMplane, MemoryUserPtr, 0, 0};
+    const int r = ioctl(s, IocReqbufs, request, sizeof request, sizeof request);
+    if (r) { failed(51, r); return false; }
+    if (s->direct) giveSurfacesBack(s);
+    for (Mapped &m : s->capture) unmapBuffer(s, m);
+    s->direct = false;
+    s->captureCount = 0;
+    IOLog("vt %u source change\n", s->v4l2);
+    return setUpCapture(s);
+}
+
 void workerMain(void *argument, wait_result_t) {
     Session *s = static_cast<Session *>(argument);
     bool idle = false;
@@ -1605,7 +1629,12 @@ void workerMain(void *argument, wait_result_t) {
         const Event e = s->events[s->eventTail++ % 64];
         IOLockUnlock(s->lock);
         if (e.kind == MediaEvtEvent && e.type == EventSourceChange) {
+            // While it streams, the sequence changed its size, bit depth or picture buffers: what is decoded comes out up to the
+            // buffer with BufFlagLast, then the queue is set up anew (V4L2's dynamic resolution change).
             if (!s->captureStreaming) setUpCapture(s);
+            else s->sourceChange = SourceChanges;
+        } else if (e.kind == MediaEvtEvent && e.type == IrisEventCaptureOff) {
+            if (s->sourceChange == SourceChangeStops && !restartCapture(s)) letGo(s);
         } else if (e.kind == MediaEvtDqbuf && e.type == TypeOutputMplane && e.index < OutputBuffers) {
             IOLockLock(s->lock);
             s->output[e.index].queued = false;
@@ -1613,7 +1642,9 @@ void workerMain(void *argument, wait_result_t) {
         } else if (e.kind == MediaEvtDqbuf && e.type == TypeCaptureMplane && e.index < s->captureCount) {
             s->capture[e.index].queued = false;
             bool handedOver = false;
-            if (e.bytesused && !(e.flags & BufFlagError) && isOutstanding(s, e.sec)) {
+            if (s->sourceChange == SourceChangeStops) {
+                // Given back by the queue's stop, nothing decoded in it.
+            } else if (e.bytesused && !(e.flags & BufFlagError) && isOutstanding(s, e.sec)) {
                 handedOver = emitFrame(s, e.index, e.sec, e.bytesused);
                 forgetFrame(s, e.sec);
                 IOLockLock(s->lock);
@@ -1627,9 +1658,18 @@ void workerMain(void *argument, wait_result_t) {
                 if (s->pendingFrames) --s->pendingFrames;
                 IOLockUnlock(s->lock);
             }
-            if (e.flags & BufFlagLast) endDrain(s);
+            const bool changes = s->sourceChange == SourceChanges && (e.flags & BufFlagLast);
+            if ((e.flags & BufFlagLast) && !changes) endDrain(s);
             if (handedOver) dropSurface(s->capture[e.index]);
-            if (!s->direct) {
+            if (changes) {
+                s->sourceChange = SourceChangeStops;
+                uint32_t type = TypeCaptureMplane;
+                const int r = ioctl(s, IocStreamoff, &type, 4, 0);
+                if (r) { failed(59, r); letGo(s); }
+            }
+            if (s->sourceChange == SourceChangeStops) {
+                // The queue is off: a buffer it gave back stays here.
+            } else if (!s->direct) {
                 requeueCapture(s, e.index);
             } else {
                 // Every slot without a surface (this one, or one an earlier Dbuf failed for) takes one and goes back.
@@ -1644,9 +1684,7 @@ void workerMain(void *argument, wait_result_t) {
         } else if (e.kind == MediaEvtError) {
             // The device session is gone (the firmware failed it): let it go as when evicted, a new one at the next sync.
             failed(70, 0);
-            IOLockLock(s->lock);
-            s->evict = true;
-            IOLockUnlock(s->lock);
+            letGo(s);
         }
     }
     s->workerRunning = false;
@@ -2921,6 +2959,7 @@ void closeDevice(Session *s) {
         iris_media_close(s->device, s->v4l2);
     }
     s->open = s->outputStreaming = s->captureStreaming = s->fast = s->direct = false;
+    s->sourceChange = SourceSteady;
     s->captureCount = 0;
     // Drop cached IOSurface references when a decoder session idles out without dinv so lingering
     // aerial sessions do not pin retired 4K pool surfaces; resume re-opens s->surfaces on demand.
