@@ -132,6 +132,7 @@ struct qcom_iris_session {
     bool color_described;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
     bool color_range_set;
+    bool enc_speed_first;            /* the client prefers speed to quality: the power save mode at any size */
 #endif
     struct qcom_iris_cap_value caps[QcomIrisCapMax];
     uint32_t hfi_rc_type, hfi_layer_type, hfi_layer_count;

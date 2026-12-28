@@ -14,6 +14,12 @@
 #define BIT_DEPTH_8 ((8u << 16) | 8u)
 #define BIT_DEPTH_10 ((10u << 16) | 10u)
 #define UNSPECIFIED_COLOR_FORMAT 5
+#define HFI_LEVEL_NONE 0xffffffffu      /* hfi_property.h (msm-vidc), enum hfi_level_type */
+/* enum msm_vidc_quality_mode, and core_data_kalama's MAX_MBPF_HQ (1920x1088) and MAX_MBPS_HQ (at 60 frames a second) */
+#define MAX_QUALITY_MODE 1u
+#define POWER_SAVE_MODE 2u
+#define MAX_MBPF_HQ 8160u
+#define MAX_MBPS_HQ 489600u
 
 /* ---- capability tables (iris_hfi_gen2.c inst_fw_cap_sm8550_dec / _enc) and their setters (iris_ctrls.c) ---- */
 enum setter {
@@ -193,7 +199,8 @@ static int apply_setter(struct qcom_iris_session *s, enum qcom_iris_cap id)
     }
     case SetLevel: {
         const enum qcom_iris_cap l = h264(s) ? QcomIrisCapLevelH264 : QcomIrisCapLevelHevc;
-        return property_u32(s, s->caps[l].hfi_id, port, HFI_PAYLOAD_U32_ENUM, cap_value(s, l));
+        /* msm_vidc_set_level: without a level from the client the firmware picks the one the size, rate and bitrate need. */
+        return property_u32(s, s->caps[l].hfi_id, port, HFI_PAYLOAD_U32_ENUM, client_set(s, l) ? cap_value(s, l) : HFI_LEVEL_NONE);
     }
     case SetHeaderModeGen2: {
         uint32_t v;
@@ -998,6 +1005,18 @@ int qcom_iris_encoder_start_input(struct qcom_iris_session *s)
     streamon(s, true);
     return s->state == QcomIrisError ? -EINVAL_ : 0;
 }
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+/* msm_venc_set_quality_mode with msm_vidc_decide_quality_mode_iris3 for a realtime session: the maximum quality mode takes 675 VPP
+ * cycles a macroblock and the power save mode 320 (MB_CYCLES_VPP, MB_CYCLES_LP), so only up to 1080p60 is coded in the former. */
+static int set_quality_mode(struct qcom_iris_session *s)
+{
+    const uint32_t mbpf = ((s->crop_width + 15) / 16) * ((s->crop_height + 15) / 16);
+    uint32_t mode = POWER_SAVE_MODE;
+    if (!s->enc_speed_first && (!cap_value(s, QcomIrisCapGopSize) || (mbpf <= MAX_MBPF_HQ && mbpf * s->frame_rate <= MAX_MBPS_HQ)))
+        mode = MAX_QUALITY_MODE;
+    return property_u32(s, HFI_PROP_QUALITY_MODE, HFI_PORT_BITSTREAM, HFI_PAYLOAD_U32_ENUM, mode);
+}
+#endif
 /* iris_venc_streamon_output */
 int qcom_iris_encoder_start_output(struct qcom_iris_session *s)
 {
@@ -1005,6 +1024,9 @@ int qcom_iris_encoder_start_output(struct qcom_iris_session *s)
     int r = set_properties(s, false);
     if (!r) r = persist(s, QcomIrisBufArp);
     if (!r) r = create_and_queue(s, enc_output_internal, COUNT(enc_output_internal));
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    if (!r) r = set_quality_mode(s);
+#endif
     if (!r) r = session_start(s, false);
     if (r) return r;
     uint32_t clear = 0;
