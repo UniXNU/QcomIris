@@ -132,6 +132,8 @@ static u32 iris_enc_bitstream_buffer_size(struct iris_inst *inst)
         bitstream_size = (bitstream_size >> 2);
     if ((!frame_rc || bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CQ) && bitstream_size < yuv_size)
         bitstream_size = (bitstream_size << 1);
+    /* HFI_BUFFER_BITSTREAM_ENC (hfi_buffer_iris3.h): HEVC is sized for 10-bit input whatever the session's input is. */
+    if (inst->codec == V4L2_PIX_FMT_HEVC) bitstream_size += bitstream_size >> 2;
     return ALIGN(bitstream_size, 4096);
 }
 

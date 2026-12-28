@@ -67,8 +67,8 @@ int main(void)
     e.dst_width = 1920; e.dst_height = 1088;   /* coded size aligned to 32 for HEVC */
     e.crop_width = 1920; e.crop_height = 1080;
     e.num_vpp_pipe = 4; e.max_mbpf = (8192 * 4352) / 256; e.stage = 2; e.frame_rc = 1;
-    /* 1920x1088 above 720p: 1920 * 1088 * 3 / 4, rounded to 4 KiB */
-    assert(qcom_iris_buffer_size(&e, QcomIrisBufOutput) == ((1920u * 1088 * 3 / 4 + 4095) & ~4095u));
+    /* 1920x1088 above 720p: 1920 * 1088 * 3 / 4, a quarter more for HEVC, rounded to 4 KiB */
+    assert(qcom_iris_buffer_size(&e, QcomIrisBufOutput) == ((1920u * 1088 * 3 / 4 * 5 / 4 + 4095) & ~4095u));
     const enum qcom_iris_buffer enc_internal[] = {QcomIrisBufBin, QcomIrisBufComv, QcomIrisBufNonComv, QcomIrisBufLine,
                                                   QcomIrisBufArp, QcomIrisBufScratch2, QcomIrisBufVpss};
     for (unsigned i = 0; i < sizeof enc_internal / sizeof enc_internal[0]; ++i) {
