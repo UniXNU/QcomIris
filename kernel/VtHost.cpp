@@ -306,6 +306,10 @@ void releaseSurface(IOUserClient *client, uint32_t id) {
     }
 }
 
+// The answers of a lookup by ID of a surface this client may not look up: iOS 27.0.1 gives kIOReturnBadArgument
+// (0xfffffe000a34beb4), also for a surface the client already knows.
+bool lookupRefused(IOReturn status) { return status == kIOReturnNotPermitted || status == kIOReturnBadArgument; }
+
 bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserClient *holder = nullptr,
                    IOReturn *outStatus = nullptr) {
     uint8_t *result = static_cast<uint8_t *>(IOMallocZero(LockResultBytes));
@@ -346,7 +350,7 @@ bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserC
             failed(40, int32_t(view.planes));
             releaseSurface(client, id);
         }
-    } else if (holder || status != kIOReturnNotPermitted) {
+    } else if (holder || !lookupRefused(status)) {
         failed(41, status);
     }
     trace("lookup %u: %#x planes %u base %#llx size %#llx", id, status, view.planes, view.base, view.size);
@@ -2973,7 +2977,7 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
         if (!s->surfaces) s->surfaces = openSurfaceClient(s->client->task);
         IOReturn lookupErr = kIOReturnSuccess;
         surface = s->surfaces && lookupSurface(s->surfaces, surfaces[0], view, nullptr, &lookupErr);
-        if (!surface && s->surfaces && lookupErr == kIOReturnNotPermitted) {
+        if (!surface && s->surfaces && lookupRefused(lookupErr)) {
             if (!s->holder) s->holder = processSurfaceClient(s->client->pid);
             surface = s->holder && lookupSurface(s->surfaces, surfaces[0], view, s->holder);
         }
