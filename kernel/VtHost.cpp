@@ -2925,11 +2925,13 @@ void encoderPixelBufferAttributes(Session *s) {
         w.plist(cc(",pba"), *p, attributes);
         sendToGuest(s->client, w, buffer);
         delete p;
-        // TEsr, one way: a tile starts at a chroma sample, and its part lies within the pixel buffer.
+        // TEsr, one way: a tile starts at a chroma sample. A tile past the picture's edge comes as the part inside it (,tia) and is filled
+        // up here (feedFrame), as Apple's encoder says of itself (24A446 ave.videoencoder 0x2bdae164c). Without it CMPhoto copies the
+        // part to a buffer of the tile's size first (0x1a655e674, 0x1a658ef18), and that copy may precede the GPU's writes.
         p = new Plist();
         if (!p) return;
         const int names[3] = {p->string("HorizontalOffsetAlignment"), p->string("VerticalOffsetAlignment"), p->string("EncoderSupportsSourcePadding")};
-        const int needs[3] = {p->integer(2), p->integer(2), p->boolean(false)};
+        const int needs[3] = {p->integer(2), p->integer(2), p->boolean(true)};
         const int requirements = p->dict(names, needs, 3);
         Writer r(buffer, sizeof buffer);
         r.header(cc("TEsr"), 0, s->uuid, 0);
