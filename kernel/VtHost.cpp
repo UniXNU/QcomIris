@@ -20,6 +20,7 @@
 //   dfin   answered by the worker once the frames given so far are handed over (at most two seconds later): a codec keeps
 //          frames back (the codec holds even a lone IDR), so the decoder is drained (V4L2_DEC_CMD_STOP, until a LAST buffer
 //          or EOS) and started again (V4L2_DEC_CMD_START); dinv tears the V4L2 session down; -dec forgets the instance.
+//   jcap jenc jdec   the JPEG session, over the camera subsystem's encoder (see "The JPEG session").
 // Nothing here waits, on the guest's thread, for anything the guest must answer first: VideoToolboxParavirtualizationSupport
 // holds its lock across the whole send (selector 3), so a wait there for a Dbuf reply the guest cannot send would hang both.
 // The session's worker thread takes the device's events: SOURCE_CHANGE sets the CAPTURE queue up (G_FMT, REQBUFS MMAP, every
@@ -64,6 +65,18 @@ IOReturn native_adreno_service_wait_writers(uint64_t first_pa, uint32_t timeout_
 OSObject *native_legacy_surface_lookup(OSObject *root, uint32_t id, task_t task) __attribute__((weak_import));
 IOReturn native_legacy_surface_device_lock(OSObject *surface, uint32_t options) __attribute__((weak_import));
 IOReturn native_legacy_surface_device_unlock(OSObject *surface, uint32_t options) __attribute__((weak_import));
+IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *surface) __attribute__((weak_import));
+uint32_t native_legacy_surface_format(OSObject *surface) __attribute__((weak_import));
+uint32_t native_legacy_surface_planes(OSObject *surface) __attribute__((weak_import));
+uint64_t fuxi_surface_plane_offset(OSObject *surface, uint32_t plane) __attribute__((weak_import));
+uint64_t fuxi_surface_plane_stride(OSObject *surface, uint32_t plane) __attribute__((weak_import));
+uint64_t fuxi_surface_plane_width(OSObject *surface, uint32_t plane) __attribute__((weak_import));
+uint64_t fuxi_surface_plane_height(OSObject *surface, uint32_t plane) __attribute__((weak_import));
+// FuxiCamera: the JPEG encoder of the camera subsystem (QcomCameraDarwin.h).
+int qcom_camera_jpeg_available(void) __attribute__((weak_import));
+int qcom_camera_jpeg_encode(IOMemoryDescriptor *src, uint32_t width, uint32_t height, uint32_t stride, uint64_t luma, uint64_t chroma,
+                            const uint16_t quant[128], IOMemoryDescriptor *dst, uint32_t *bytes) __attribute__((weak_import));
+void proc_selfname(char *name, int size);
 ipc_space_t get_task_ipcspace(task_t task);
 kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 
@@ -3364,6 +3377,190 @@ void decoderList(Client *c, const Header &h) {
     if (buffer) IOFree(buffer, 4096);
 }
 
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+// --- The JPEG session -------------------------------------------------------------------------------------------------------
+// CMPhoto's hardware JPEG (24A446: VideoToolbox 0x18edc8064 to 0x18edc8510, CMPhoto 0x1a6758c9c to 0x1a6759448), without a session
+// on this side: a request has all of its state.
+//   jcap   answered with ,err and ,jca: Version and NumberOfCores must be there; SupportsInterchangeFormats, SupportsMissingEOI,
+//          SupportsRSTLogging and Supports16BitQuantizationTables are false when left out. CMPhoto asks once in a process.
+//   jenc   the surfaces of the picture and of the file, and ,joo: PixelsX, PixelsY, XOffset, YOffset, Subsampling (0 is 4:2:0,
+//          table 0x1a67b87e8), Flags, RecordRSTOffsets, LumaQuant and ChromaQuant (64 bytes each, by rows). Answered with ,err and
+//          ,jes, the size of the file. 0xe00002e8 has CMPhoto try again with a larger surface or a lower quality (0x1a6545bc4).
+//   jdec   refused: the camera subsystem has an encoder only. CMPhoto then decodes in software unless its client asked for hardware
+//          (0x1a650db94 to 0x1a650dbd8), which CMCapture does not when it decodes a Live Photo's frames (0x1b0630244).
+// The encoder has power only while the camera runs, so the capture daemon alone is offered it. One thread does the requests: a
+// frame takes milliseconds, and the guest holds its transport's lock while it sends.
+struct JpegJob {
+    Client *client;
+    Header header;
+    OSObject *source, *target;
+    uint32_t width, height;
+    uint16_t quant[128];
+};
+struct JpegQueue {
+    static constexpr unsigned Room = 8;
+    IOLock *lock = nullptr;
+    JpegJob jobs[Room] = {};
+    unsigned head = 0, tail = 0;
+    Client *running = nullptr;   // whose request the thread has
+    bool started = false;
+};
+JpegQueue *gJpeg;
+
+bool jpegOffered() {
+    if (!&qcom_camera_jpeg_available || !&qcom_camera_jpeg_encode || !&native_legacy_surface_lookup || !&native_legacy_surface_descriptor ||
+        !&native_legacy_surface_format || !&native_legacy_surface_planes || !&fuxi_surface_plane_offset || !&fuxi_surface_plane_stride ||
+        !&fuxi_surface_plane_width || !&fuxi_surface_plane_height) return false;
+    char name[32] = "";
+    proc_selfname(name, sizeof name);
+    return !strcmp(name, "cameracaptured") && qcom_camera_jpeg_available();
+}
+
+void releaseJpeg(JpegJob &job) {
+    OSSafeReleaseNULL(job.source);
+    OSSafeReleaseNULL(job.target);
+}
+
+int encodeJpeg(const JpegJob &job, uint32_t &bytes) {
+    OSObject *source = job.source;
+    const uint64_t stride = fuxi_surface_plane_stride(source, 0);
+    if (native_legacy_surface_format(source) != cc("420f") || native_legacy_surface_planes(source) != 2 ||
+        fuxi_surface_plane_width(source, 0) < job.width || fuxi_surface_plane_height(source, 0) < job.height ||
+        fuxi_surface_plane_height(source, 1) < job.height / 2 || stride > UINT32_MAX || fuxi_surface_plane_stride(source, 1) != stride)
+        return kIOReturnUnsupported;
+    IOMemoryDescriptor *from = native_legacy_surface_descriptor(source), *to = native_legacy_surface_descriptor(job.target);
+    if (!from || !to) return kIOReturnBadArgument;
+    if (&native_adreno_service_wait_writers) {
+        IOByteCount run = 0;
+        const uint64_t first = from->getPhysicalSegment(0, &run, kIOMemoryMapperNone);
+        const IOReturn status = first ? native_adreno_service_wait_writers(first & ~4095ull, SurfaceWaitMs) : kIOReturnVMError;
+        if (status != kIOReturnSuccess) return status;
+    }
+    return qcom_camera_jpeg_encode(from, job.width, job.height, uint32_t(stride), fuxi_surface_plane_offset(source, 0),
+                                   fuxi_surface_plane_offset(source, 1), job.quant, to, &bytes);
+}
+
+void jpegWorkerMain(void *argument, wait_result_t) {
+    JpegQueue *q = static_cast<JpegQueue *>(argument);
+    IOLockLock(q->lock);
+    for (;;) {
+        while (q->head == q->tail) IOLockSleep(q->lock, &q->head, THREAD_UNINT);
+        JpegJob job = q->jobs[q->tail++ % JpegQueue::Room];
+        q->running = job.client;
+        IOLockUnlock(q->lock);
+        uint32_t bytes = 0;
+        const int error = encodeJpeg(job, bytes);
+        releaseJpeg(job);
+        uint8_t buffer[128];
+        Writer w(buffer, sizeof buffer);
+        w.header(job.header.type, FlagReply, job.header.uuid, job.header.request);
+        w.s32(cc(",err"), error);
+        if (!error) w.u32(cc(",jes"), bytes);
+        sendToGuest(job.client, w, buffer);
+        IOLockLock(q->lock);
+        q->running = nullptr;
+        IOLockWakeup(q->lock, &q->running, false);
+    }
+}
+
+JpegQueue *jpegQueue() {
+    if (!gJpeg) {
+        JpegQueue *q = new JpegQueue();
+        if (!q) return nullptr;
+        q->lock = IOLockAlloc();
+        if (!q->lock || !OSCompareAndSwapPtr(nullptr, q, &gJpeg)) {
+            if (q->lock) IOLockFree(q->lock);
+            delete q;
+        }
+    }
+    return gJpeg;
+}
+
+void jpegCapabilities(Client *c, const Header &h) {
+    Plist *p = jpegOffered() ? new Plist() : nullptr;
+    if (!p) { replyStatus(c, h, -12900); return; }
+    const int keys[2] = {p->string("Version"), p->string("NumberOfCores")}, values[2] = {p->integer(1), p->integer(1)};
+    const int capabilities = p->dict(keys, values, 2);
+    uint8_t buffer[256];
+    Writer w(buffer, sizeof buffer);
+    w.header(h.type, FlagReply, h.uuid, h.request);
+    w.s32(cc(",err"), 0);
+    w.plist(cc(",jca"), *p, capabilities);
+    sendToGuest(c, w, buffer);
+    delete p;
+}
+
+bool jpegTable(const uint8_t *p, uint32_t n, uint64_t off, uint16_t *out) {
+    uint64_t at = off + 1, length = 0;
+    if ((p[off] & 0xf0) != 0x40 || !plistLength(p, n, at, p[off], length) || length != 64 || at + length > n - 32) return false;
+    for (unsigned i = 0; i < 64; ++i) out[i] = p[at + i];
+    return true;
+}
+
+// jenc: 0 once the thread has it and will answer.
+int queueJpeg(Client *c, const Header &h, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount) {
+    JpegQueue *q = jpegOffered() ? jpegQueue() : nullptr;
+    if (!q) return -12900;
+    Param options;
+    if (surfaceCount != 2 || !param(m, n, cc(",joo"), options)) return -12902;
+    JpegJob job = {};
+    job.client = c;
+    job.header = h;
+    int64_t x = -1, y = -1, subsampling = -1, restarts = 0, width = 0, height = 0;
+    bool luma = false, chroma = false;
+    const struct { const char *name; int64_t *value; } numbers[] = {
+        {"PixelsX", &width}, {"PixelsY", &height}, {"XOffset", &x}, {"YOffset", &y}, {"Subsampling", &subsampling}, {"RecordRSTOffsets", &restarts},
+    };
+    plistEachEntry(options.value, options.size, [&](const char *name, uint64_t off) {
+        int64_t value;
+        for (const auto &e : numbers)
+            if (!strcmp(name, e.name) && plistNodeFixed(options.value, options.size, off, value)) *e.value = value / (1 << 16);
+        if (!strcmp(name, "LumaQuant")) luma = jpegTable(options.value, options.size, off, job.quant);
+        if (!strcmp(name, "ChromaQuant")) chroma = jpegTable(options.value, options.size, off, job.quant + 64);
+    });
+    if (width <= 0 || width > 0xffff || height <= 0 || height > 0xffff || !luma || !chroma) return -12902;
+    if (x || y || subsampling || restarts) return kIOReturnUnsupported;
+    job.width = uint32_t(width);
+    job.height = uint32_t(height);
+    IOService *root = surfaceRoot();
+    job.source = root ? native_legacy_surface_lookup(root, surfaces[0], c->task) : nullptr;
+    job.target = root ? native_legacy_surface_lookup(root, surfaces[1], c->task) : nullptr;
+    int error = job.source && job.target ? 0 : int(kIOReturnNotFound);
+    IOLockLock(q->lock);
+    if (!error && !q->started) {
+        thread_t thread;
+        q->started = kernel_thread_start(jpegWorkerMain, q, &thread) == KERN_SUCCESS;
+        if (q->started) thread_deallocate(thread);
+        else error = -12904;
+    }
+    if (!error && q->head - q->tail >= JpegQueue::Room) error = kIOReturnNoResources;
+    if (!error) {
+        q->jobs[q->head++ % JpegQueue::Room] = job;
+        IOLockWakeup(q->lock, &q->head, false);
+    }
+    IOLockUnlock(q->lock);
+    if (error) releaseJpeg(job);
+    return error;
+}
+
+// The client goes: its waiting requests with it, once the one being done is over.
+void forgetJpeg(Client *c) {
+    JpegQueue *q = gJpeg;
+    if (!q) return;
+    IOLockLock(q->lock);
+    unsigned kept = q->tail;
+    for (unsigned i = q->tail; i != q->head; ++i) {
+        JpegJob &job = q->jobs[i % JpegQueue::Room];
+        if (job.client == c) releaseJpeg(job);
+        else if (i == kept) ++kept;
+        else q->jobs[kept++ % JpegQueue::Room] = job;
+    }
+    q->head = kept;
+    while (q->running == c) IOLockSleep(q->lock, &q->running, THREAD_UNINT);
+    IOLockUnlock(q->lock);
+}
+#endif
+
 // encs: H.264 and HEVC encoders over the iris media encoder (VTCodecType a number here, as the Mac's host answers).
 void encoderList(Client *c, const Header &h) {
     Plist *p = new Plist();
@@ -4068,6 +4265,9 @@ void *vt_host_client_open(void *transport, bool (*send)(void *, const uint8_t *,
 void vt_host_client_close(void *host) {
     Client *c = static_cast<Client *>(host);
     if (!c) return;
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    forgetJpeg(c);
+#endif
     for (;;) {
         IOLockLock(c->listLock);
         Session *s = c->sessions;
@@ -4193,6 +4393,11 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
     case cc("encs"): encoderList(c, h); break;
     case cc("+enc"): createDecoder(c, h, m, n); break;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
+    case cc("jcap"): jpegCapabilities(c, h); break;
+    case cc("jenc"):
+        if (const int error = queueJpeg(c, h, m, n, surfaces, surfaceCount)) replyStatus(c, h, error);
+        break;
+    case cc("jdec"): replyStatus(c, h, -12900); break;
     case cc("eset"): replyStatus(c, h, s && s->encoder ? setEncoderProperty(s, m, n) : -12903); break;
     case cc("emul"): replyStatus(c, h, s && s->encoder ? setEncoderProperties(s, m, n) : -12903); break;
     case cc("epfr"): replyStatus(c, h, 0); break;

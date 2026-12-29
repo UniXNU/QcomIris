@@ -64,6 +64,18 @@ static std::atomic<uint32_t> gDeviceLocks{0}, gDeviceUnlocks{0};
 extern "C" OSObject *native_legacy_surface_lookup(OSObject *, uint32_t, task_t) { return new WrittenSurface; }
 extern "C" IOReturn native_legacy_surface_device_lock(OSObject *, uint32_t) { ++gDeviceLocks; return kIOReturnSuccess; }
 extern "C" IOReturn native_legacy_surface_device_unlock(OSObject *, uint32_t) { ++gDeviceUnlocks; return kIOReturnSuccess; }
+// The JPEG session's stand-ins: a board without the camera's encoder.
+extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *) { return nullptr; }
+extern "C" uint32_t native_legacy_surface_format(OSObject *) { return 0; }
+extern "C" uint32_t native_legacy_surface_planes(OSObject *) { return 0; }
+extern "C" uint64_t fuxi_surface_plane_offset(OSObject *, uint32_t) { return 0; }
+extern "C" uint64_t fuxi_surface_plane_stride(OSObject *, uint32_t) { return 0; }
+extern "C" uint64_t fuxi_surface_plane_width(OSObject *, uint32_t) { return 0; }
+extern "C" uint64_t fuxi_surface_plane_height(OSObject *, uint32_t) { return 0; }
+extern "C" int qcom_camera_jpeg_available(void) { return 0; }
+extern "C" int qcom_camera_jpeg_encode(IOMemoryDescriptor *, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, const uint16_t *,
+                                       IOMemoryDescriptor *, uint32_t *) { return kIOReturnUnsupported; }
+extern "C" void proc_selfname(char *name, int size) { snprintf(name, size_t(size), "vthost_host"); }
 extern "C" ipc_space_t get_task_ipcspace(task_t) { return reinterpret_cast<ipc_space_t>(0x3); }
 extern "C" kern_return_t mach_port_deallocate(ipc_space_t, mach_port_name_t) { return 0; }
 

@@ -22,6 +22,9 @@ typedef uint32_t mach_port_name_t;
 enum : IOReturn {
     kIOReturnSuccess = 0,
     kIOReturnNoMemory = -536870211,
+    kIOReturnNoResources = -536870210,
+    kIOReturnUnsupported = -536870201,
+    kIOReturnNotFound = -536870160,
     kIOReturnBadArgument = -536870206,
     kIOReturnNotPermitted = -536870174,
     kIOReturnTimeout = -536870186,
