@@ -15,6 +15,7 @@
 #define BIT_DEPTH_10 ((10u << 16) | 10u)
 #define UNSPECIFIED_COLOR_FORMAT 5
 #define HFI_LEVEL_NONE 0xffffffffu      /* hfi_property.h (msm-vidc), enum hfi_level_type */
+#define HFI_PROP_CONSTANT_QUALITY 0x03000143u   /* hfi_property.h (msm-vidc) */
 /* enum msm_vidc_quality_mode, and core_data_kalama's MAX_MBPF_HQ (1920x1088) and MAX_MBPS_HQ (at 60 frames a second) */
 #define MAX_QUALITY_MODE 1u
 #define POWER_SAVE_MODE 2u
@@ -25,7 +26,7 @@
 enum setter {
     SetNone = 0, SetU32Enum, SetU32, SetStage, SetPipe, SetProfile, SetLevel, SetHeaderModeGen2, SetBitrateGen2, SetPeakBitrate,
     SetBitrateModeGen2, SetTimeDeltaRc, SetEntropyGen2, SetMinQp, SetMaxQp, SetFrameQp, SetRotation, SetFlip, SetIrPeriodGen2,
-    SetLtrCountGen2, SetUseAndMarkLtr, SetLayerType, SetLayerCountGen2, SetLayerBitrate, SetReqSyncFrame,
+    SetLtrCountGen2, SetUseAndMarkLtr, SetLayerType, SetLayerCountGen2, SetLayerBitrate, SetReqSyncFrame, SetConstantQuality,
 };
 struct cap_def {uint8_t id; int64_t min, max, value; uint32_t hfi_id, flags; uint8_t setter;};
 #define OUT QcomIrisCapOutputPort
@@ -72,7 +73,7 @@ static const struct cap_def enc_caps[] = {
     {QcomIrisCapPrependSpsPpsToIdr, 0, 1, 0, 0, 0, SetNone},
     {QcomIrisCapBitrate, 1, BITRATE_MAX, 20000000, HFI_PROP_TOTAL_BITRATE, OUT | IN | DYN, SetBitrateGen2},
     {QcomIrisCapBitratePeak, 1, BITRATE_MAX, 20000000, HFI_PROP_TOTAL_PEAK_BITRATE, OUT | IN | DYN, SetPeakBitrate},
-    {QcomIrisCapBitrateMode, 0, 1, 0, HFI_PROP_RATE_CONTROL, OUT | MENU, SetBitrateModeGen2},
+    {QcomIrisCapBitrateMode, 0, 2, 0, HFI_PROP_RATE_CONTROL, OUT | MENU, SetBitrateModeGen2},   /* CQ: HEVC (qcom_iris_session_set_cap) */
     {QcomIrisCapTimeDeltaBasedRc, 0, 1, 0, HFI_PROP_TIME_DELTA_BASED_RATE_CONTROL, OUT, SetTimeDeltaRc},
     {QcomIrisCapFrameSkipMode, 0, 2, 0, 0, OUT | MENU, SetNone},
     {QcomIrisCapFrameRcEnable, 0, 1, 1, 0, 0, SetNone},
@@ -123,6 +124,8 @@ static const struct cap_def enc_caps[] = {
     {QcomIrisCapLayer4BitrateHevc, 1, BITRATE_MAX, 20000000, HFI_PROP_BITRATE_LAYER5, OUT | IN | DYN, SetLayerBitrate},
     {QcomIrisCapLayer5BitrateHevc, 1, BITRATE_MAX, 20000000, HFI_PROP_BITRATE_LAYER6, OUT | IN | DYN, SetLayerBitrate},
     {QcomIrisCapRequestSyncFrame, 0, 1, 0, HFI_PROP_REQUEST_SYNC_FRAME, IN | DYN, SetReqSyncFrame},
+    /* msm_vidc_kalama.c, CONSTANT_QUALITY of HEVC: V4L2_CID_MPEG_VIDEO_CONSTANT_QUALITY's 1 (lowest) to 100. */
+    {QcomIrisCapConstantQuality, 1, 100, 90, HFI_PROP_CONSTANT_QUALITY, OUT | IN | DYN, SetConstantQuality},
 };
 #undef OUT
 #undef IN
@@ -238,7 +241,12 @@ static int apply_setter(struct qcom_iris_session *s, enum qcom_iris_cap id)
         s->hfi_rc_type = rc;
         return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32_ENUM, rc);
     }
-    case SetTimeDeltaRc: return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, cap_value(s, id));
+    case SetTimeDeltaRc:
+        /* msm_vidc_adjust_delta_based_rc: none without a bit rate to keep. */
+        return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32,
+                            s->hfi_rc_type == HFI_RC_CQ || s->hfi_rc_type == HFI_RC_OFF ? 0 : cap_value(s, id));
+    case SetConstantQuality:   /* msm_vidc_set_constant_quality */
+        return s->hfi_rc_type == HFI_RC_CQ ? property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, cap_value(s, id)) : 0;
     case SetEntropyGen2: {
         if (!h264(s)) return 0;
         uint32_t mode = cap_value(s, id);
@@ -1074,6 +1082,7 @@ int qcom_iris_encoder_resume(struct qcom_iris_session *s) {return s->encoder ? s
 int qcom_iris_session_set_cap(struct qcom_iris_session *s, enum qcom_iris_cap id, int64_t value)
 {
     if ((unsigned)id >= QcomIrisCapMax || !s->caps[id].valid || value < s->caps[id].min || value > s->caps[id].max) return -EINVAL_;
+    if (id == QcomIrisCapBitrateMode && value == QcomIrisBitrateModeCq && h264(s)) return -EINVAL_;
     s->caps[id].value = value;
     s->caps[id].flags |= QcomIrisCapClientSet;
     if ((input_streaming(s) || output_streaming(s)) && (s->caps[id].flags & QcomIrisCapDynamic) && s->caps[id].setter)

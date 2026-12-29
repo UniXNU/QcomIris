@@ -494,6 +494,11 @@ struct Session {
 
     // An encoder's frames (efrm), in the order given: the frame ID, its pixel buffer's UUID, its times, its IOSurface; fed once
     // copied into an OUTPUT buffer, forgotten once handed over (Eemt).
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    static constexpr unsigned FrameRing = 256;   // the tiles of a picture (epti ... ecti): 192 of 512x512 at 8064x6048
+#else
+    static constexpr unsigned FrameRing = 64;
+#endif
     struct Frame {
         int64_t frame;
         uint8_t uuid[16];
@@ -504,9 +509,15 @@ struct Session {
         bool forceKey;
         bool releaseAfterFeed;
         int64_t stamp;   // the presentation time in nanoseconds, as the device's rate control reads it; each above the last
+        uint32_t x, y, w, h;   // a tile's part of the surface (etil); w 0: a frame, the whole surface
 #endif
-    } frames[64];
+    } frames[FrameRing];
     unsigned frameHead = 0, frameTail = 0;
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    bool tileSession() const { return tiles; }
+#else
+    bool tileSession() const { return false; }
+#endif
     // The stream's parameter sets (Annex B NAL units, without start codes) and whether the guest has the description made of them.
     uint8_t sps[256] = {}, pps[256] = {}, vps[256] = {};
     uint32_t spsSize = 0, ppsSize = 0, vpsSize = 0;
@@ -524,6 +535,8 @@ struct Session {
     int32_t encProfile = 0, encLevel = -1;
     char encProfileName[40] = "";
     bool encFailed = false;   // the device refused to start or failed: no frame of the session will be coded
+    bool tiles = false;       // a tile session (ests): each frame a tile of a picture, coded on its own
+    bool tileLost = false;    // a tile given since the last ecti was not coded, which ecti's answer tells
 #endif
 
     // The host's own requests to the guest (Dbuf, Demt) and the guest's replies to them.
@@ -1701,7 +1714,14 @@ void workerMain(void *argument, wait_result_t) {
 // and answers with it) and Eemt (,frm ,err ,efl ,uui and ,sbf the sample buffer: atoms sbuf{opts stia sdat nsmp ssiz fdsc{mdia
 // vdim codc extn{dict}} sary{aray{dict}}}, little endian inside, keys as strings or indices; a message to the guest is at most
 // 16 KiB, so a larger one goes in pieces flagged 0x10, the last with the request), ecfr (answered once every frame given is
-// handed over), einv, -enc. Over iris media's stateful encoder: OUTPUT tightly packed NV12, CAPTURE the bitstream (Annex B,
+// handed over), einv, -enc.
+// A tile session (VTTileCompressionSession, a HEIF picture's grid; ParavirtualizedVideoEncoder_*Tile* and their host halves in
+// VideoToolbox of iOS 27.0.1): ests (,twh the tile's size, two =32s; TEsa and TEsr come before the answer: TEsa ,twh ,pba the pixel
+// buffers taken, TEsr ,ter the encoder's requirements), eset/emul, epti (,ept), etil (,til the tile's ID, ,uui and the surface its
+// picture, ,tio the tile's offset in it =32p, ,tia the size of the part to code =32s, ,tip properties; answered with ,err ,efl), then
+// TEcd (as Efds) and TEem (,til ,err ,efl ,uui ,sbf, in pieces as Eemt), ecti once the tiles are given: answered with ,err when all are
+// handed over. The guest takes a TEem only with a sample buffer, so a tile that was not coded is told by ecti's answer.
+// Over iris media's stateful encoder: OUTPUT tightly packed NV12, CAPTURE the bitstream (Annex B,
 // the parameter sets alone in a buffer of their own or before a key frame), V4L2_ENC_CMD_STOP to drain.
 void teardown(Session *s);
 
@@ -1716,6 +1736,7 @@ enum : uint32_t {
     CidHevcMinQp = 0x00990b58, CidHevcMaxQp = 0x00990b59,
     CidHevcProfile = 0x00990b67, CidHevcLevel = 0x00990b68,
     CidPrependSpsPpsToIdr = 0x00990b84,
+    CidFrameRcEnable = 0x009909d7, CidHevcIFrameQp = 0x00990b5a, CidConstantQuality = 0x00990b85,
 };
 
 bool hevcSession(const Session *s);
@@ -1824,17 +1845,25 @@ constexpr struct { const char *name; char type; } EncoderProperties[] = {   // '
     {"Priority", 'n'}, {"InputPixelFormat", 'n'}, {"MaximumRealTimeFrameRate", 'n'}, {"RelaxAverageBitRateTarget", 'b'},
     {"MinimizeMemoryUsage", 'b'}, {"SourceFrameCount", 'n'}, {"QuantizationScalingMatrixPreset", 'n'}, {"BaseLayerFrameRate", 'n'},
     {"TemporalNoiseReduction", 'b'}, {"TemporalNoiseReductionLatencyMode", 'n'},
+    // A tile session's own, as CMPhoto sets them (its VideoToolbox plug-in and CMPhotoVideoQualityController). InputQueueMaxCount,
+    // AllowPixelTransfer, RealTime and SpatialAdaptiveQPLevel are without effect: every tile of a picture is taken at once, a pixel
+    // format the encoder does not take is refused, and the quantizer follows InitialQPI or Quality alone.
+    {"Quality", 'n'}, {"InitialQPI", 'n'}, {"InputQueueMaxCount", 'n'}, {"AllowPixelTransfer", 'b'}, {"RealTime", 'b'},
+    {"SpatialAdaptiveQPLevel", 'n'},
 };
 enum : unsigned {
     PropAverageBitRate, PropConstantBitRate, PropExpectedFrameRate, PropMaxKeyFrameInterval, PropMaxKeyFrameIntervalDuration,
     PropAllowFrameReordering, PropAllowOpenGOP, PropAllowTemporalCompression, PropMinAllowedFrameQP, PropMaxAllowedFrameQP,
     PropSpeedOverQuality, PropProfileLevel, PropH264EntropyMode, PropColorPrimaries, PropTransferFunction, PropYCbCrMatrix,
     PropCount = sizeof EncoderProperties / sizeof EncoderProperties[0],
+    PropQuality = PropCount - 6, PropInitialQpI,
+    PropFrameCount = PropQuality,   // the properties of a session that codes frames
 };
 static_assert(PropCount <= Session::EncoderPropertyMax);
 constexpr uint32_t DefaultBitRate = 20000000, DefaultGop = 2 * 30 - 1;   // the capability tables' (BITRATE_DEFAULT, 2 * DEFAULT_FPS - 1)
 
 bool encSet(const Session *s, unsigned property) { return s->encSet >> property & 1; }
+unsigned propertyCount(const Session *s) { return s->tiles ? PropCount : PropFrameCount; }
 
 // The colors by CoreVideo's names and their H.273 codes (CVColorPrimariesGetIntegerCodePointForString and its like), which are
 // HFI_PROP_SIGNAL_COLOR_INFO's too (enum msm_vidc_color_primaries, _transfer_characteristics, _matrix_coefficients).
@@ -1864,6 +1893,7 @@ void setEncoderCtrl(Session *s, uint32_t cid, uint32_t val) {
 // The frames between two key frames (HFI_PROP_MAX_GOP_FRAMES counts those after the key frame: the tables' 59 is a period of 60 at
 // 30 a second), where MaxKeyFrameInterval is the period, 1 every frame a key frame; the shorter of it and the duration's.
 uint32_t encoderGop(const Session *s) {
+    if (s->tiles) return 0;
     if (encSet(s, PropAllowTemporalCompression) && !s->encValue[PropAllowTemporalCompression]) return 0;
     int64_t period = encSet(s, PropMaxKeyFrameInterval) ? s->encValue[PropMaxKeyFrameInterval] >> 16 : 0;
     if (encSet(s, PropMaxKeyFrameIntervalDuration) && s->encValue[PropMaxKeyFrameIntervalDuration] > 0) {
@@ -1910,6 +1940,18 @@ void pushEncoderProperty(Session *s, unsigned property) {
         if (s->encLevel >= 0) setEncoderCtrl(s, hevc ? CidHevcLevel : CidH264Level, uint32_t(s->encLevel));
         break;
     case PropH264EntropyMode: if (!hevc) setEncoderCtrl(s, CidH264EntropyMode, value != 0); break;   // CAVLC 0, CABAC 1
+    // kVTCompressionPropertyKey_Quality, 0.0 (lowest) to 1.0, on V4L2_CID_MPEG_VIDEO_CONSTANT_QUALITY's scale, 1 (lowest) to 100.
+    case PropQuality: {
+        const int64_t quality = (value * 100 + (1 << 15)) >> 16;
+        setEncoderCtrl(s, CidBitrateMode, 2);   // V4L2_MPEG_VIDEO_BITRATE_MODE_CQ
+        setEncoderCtrl(s, CidConstantQuality, uint32_t(quality < 1 ? 1 : quality > 100 ? 100 : quality));
+        break;
+    }
+    // The quantizer of every picture, within the device's range (msm_vidc_kalama.c, I_FRAME_QP: 1 to 51).
+    case PropInitialQpI:
+        setEncoderCtrl(s, CidFrameRcEnable, 0);
+        setEncoderCtrl(s, CidHevcIFrameQp, uint32_t(value >> 16 < 1 ? 1 : value >> 16 > 51 ? 51 : value >> 16));
+        break;
     case PropColorPrimaries: case PropTransferFunction: case PropYCbCrMatrix:
         setEncoderCtrl(s, IrisCidColorDescription, uint32_t(encoderColor(s, PropColorPrimaries)) << 16 |
                        uint32_t(encoderColor(s, PropTransferFunction)) << 8 | encoderColor(s, PropYCbCrMatrix));
@@ -1920,6 +1962,10 @@ void pushEncoderProperty(Session *s, unsigned property) {
 
 void applyEncoderControls(Session *s) {
     setEncoderCtrl(s, CidBFrames, 0);   // emitEncoded() emits invalid DTS (no frame reordering)
+    if (s->tiles) {
+        setEncoderCtrl(s, CidGopSize, encoderGop(s));
+        setEncoderCtrl(s, CidBitrateMode, 2);   // V4L2_MPEG_VIDEO_BITRATE_MODE_CQ: no picture has a rate to keep
+    }
     for (unsigned i = 0; i < PropCount; ++i) if (encSet(s, i)) pushEncoderProperty(s, i);
 }
 
@@ -1929,6 +1975,7 @@ bool profileLevel(const Session *s, const char *name, int32_t &profile, int32_t 
         {"H264_ConstrainedBaseline_", false, 1}, {"H264_Baseline_", false, 0}, {"H264_Main_", false, 2}, {"H264_ConstrainedHigh_", false, 17},
         {"H264_High_", false, 4}, {"HEVC_Main_", true, 0},
         {"HEVC_Main10_", true, 0},   // the raw input's bit depth decides (msm_vidc_adjust_profile)
+        {"HEVC_MainStill_", true, 0},   // a tile session's; the device codes 8-bit HEVC as Main, as its driver does (same)
     };
     static const char *const h264Levels[] = {"1_0", "1B", "1_1", "1_2", "1_3", "2_0", "2_1", "2_2", "3_0", "3_1", "3_2", "4_0", "4_1",
                                              "4_2", "5_0", "5_1", "5_2", "6_0"};
@@ -1950,7 +1997,7 @@ bool profileLevel(const Session *s, const char *name, int32_t &profile, int32_t 
 int setEncoderProperty(Session *s, const char *name, const uint8_t *p, uint32_t n, uint64_t off) {
     unsigned property = 0;
     while (property < PropCount && strcmp(EncoderProperties[property].name, name)) ++property;
-    if (property == PropCount) return -12900;   // kVTPropertyNotSupportedErr
+    if (property >= propertyCount(s)) return -12900;   // kVTPropertyNotSupportedErr
     char text[sizeof s->encProfileName];
     int64_t value = 0;
     if (property == PropProfileLevel) {
@@ -1968,7 +2015,7 @@ int setEncoderProperty(Session *s, const char *name, const uint8_t *p, uint32_t 
         if (!value) value = ColorUnspecified << 16;   // one the stream has no code for
     } else if (!plistNodeFixed(p, n, off, value) || value < 0) {
         // One of those without effect may be of any type.
-        if (property <= PropYCbCrMatrix) return -12902;
+        if (property <= PropYCbCrMatrix || property == PropQuality || property == PropInitialQpI) return -12902;
         value = 0;
     }
     s->encValue[property] = value;
@@ -2007,7 +2054,7 @@ int setEncoderProperties(Session *s, const uint8_t *m, uint32_t n) {
 int encoderProperty(const Session *s, const char *name, Plist &p) {
     unsigned property = 0;
     while (property < PropCount && strcmp(EncoderProperties[property].name, name)) ++property;
-    if (property == PropCount) return -1;
+    if (property >= propertyCount(s)) return -1;
     if (!encSet(s, property)) switch (property) {
     case PropAverageBitRate: return p.integer(DefaultBitRate);
     case PropExpectedFrameRate: return p.integer(30);
@@ -2183,7 +2230,7 @@ bool describeToGuest(Session *s) {
         const int extensions = p->dict(keys, values, count);
         const uint64_t request = __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED);
         Writer w(message, 4096);
-        w.header(cc("Efds"), FlagHostRequest, s->uuid, request);
+        w.header(s->tileSession() ? cc("TEcd") : cc("Efds"), FlagHostRequest, s->uuid, request);
         w.s32(cc(",cod"), int32_t(s->codec));
         w.s32(cc(",wdt"), int32_t(s->width));
         w.s32(cc(",hgt"), int32_t(s->height));
@@ -2198,6 +2245,13 @@ bool describeToGuest(Session *s) {
 
 // Eemt: one coded frame (length-prefixed NAL units), or a frame dropped (data null).
 void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint32_t size, bool key, int32_t error) {
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    if (s->tiles && !data) {   // the guest takes no tile without a sample buffer: ecti's answer tells
+        s->tileLost = true;
+        failed(99, error);
+        return;
+    }
+#endif
     const uint32_t capacity = size + 4096;
     uint8_t *sbuf = static_cast<uint8_t *>(IOMalloc(capacity));
     uint8_t *message = static_cast<uint8_t *>(IOMalloc(MaxGuestMessage));
@@ -2283,9 +2337,9 @@ void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint3
         const uint32_t room = first ? MaxGuestMessage - 48 - 24 - 20 - 20 - 32 - 16 : MaxGuestMessage - 48 - 16;
         const uint32_t chunk = sbufSize - sent < room ? sbufSize - sent : room;
         const bool last = sent + chunk == sbufSize;
-        w.header(cc("Eemt"), last ? FlagHostRequest : 0x10, s->uuid, last ? request : 0);
+        w.header(s->tileSession() ? cc("TEem") : cc("Eemt"), last ? FlagHostRequest : 0x10, s->uuid, last ? request : 0);
         if (first) {
-            w.s64(cc(",frm"), f.frame);
+            w.s64(s->tileSession() ? cc(",til") : cc(",frm"), f.frame);
             w.s32(cc(",err"), error);
             w.u32(cc(",efl"), error ? 3 : 1);   // kVTEncodeInfo_Asynchronous, | FrameDropped
             w.uuid(cc(",uui"), f.uuid);
@@ -2322,6 +2376,9 @@ void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint3
             IOLockUnlock(s->lock);
             if (replied && !error) vt_host_frames_out = vt_host_frames_out + 1;
             if (!replied) failed(83, int32_t(request));
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+            if (s->tiles && (!replied || s->replyError)) s->tileLost = true;
+#endif
             break;
         }
         vt_host_replies = vt_host_replies + 1;
@@ -2390,7 +2447,7 @@ int startEncoderQueues(Session *s, uint32_t format) {
 void failEncoder(Session *s) {
     s->encFailed = true;
     while (s->frameTail != s->frameHead) {
-        const Session::Frame f = s->frames[s->frameTail++ % 64];
+        const Session::Frame f = s->frames[s->frameTail++ % Session::FrameRing];
         if (f.frame == INT64_MIN) continue;
         IOLockUnlock(s->lock);
         emitEncoded(s, f, nullptr, 0, false, -12912);   // kVTVideoEncoderMalfunctionErr
@@ -2403,7 +2460,7 @@ bool feedFrame(Session *s) {
 #ifdef QCOM_IRIS_ENABLE_ENCODER
     if (!s->outputStreaming) {
         if (s->encFailed || s->frameHead == s->frameTail) return false;
-        const uint32_t format = s->frames[s->frameTail % 64].view.format;
+        const uint32_t format = s->frames[s->frameTail % Session::FrameRing].view.format;
         IOLockUnlock(s->lock);
         const int r = startEncoderQueues(s, format);
         IOLockLock(s->lock);
@@ -2416,7 +2473,7 @@ bool feedFrame(Session *s) {
     if (index == OutputBuffers) return false;
     Session::Frame *f = nullptr;
     for (unsigned i = s->frameTail; i != s->frameHead; ++i)
-        if (!s->frames[i % 64].fed) { f = &s->frames[i % 64]; break; }
+        if (!s->frames[i % Session::FrameRing].fed) { f = &s->frames[i % Session::FrameRing]; break; }
     if (!f) return false;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
     const bool validFmt = encoderFormat(s, f->view.format) && tenBitFormat(f->view.format) == s->encTenBit;
@@ -2446,22 +2503,40 @@ bool feedFrame(Session *s) {
     const uint32_t stride = s->encStride ? s->encStride : w;
     const uint32_t scanline = s->encScanline ? s->encScanline : h;
     const uint32_t yBytes = stride * scanline, uvRows = scanline / 2, need = yBytes + stride * uvRows;
-    const uint32_t yRows = h < view.plane[0].height ? h : uint32_t(view.plane[0].height);
-    const uint32_t uvInRows = h / 2 < view.plane[1].height ? h / 2 : uint32_t(view.plane[1].height);
+    // A tile's part of the surface, as queueEncodeFrame checked it; where it is smaller than the tile, its last column and row go on.
+    const bool tile = frameCopy.w != 0;
+    const uint32_t bytes = s->encTenBit ? 2 : 1, partW = tile ? frameCopy.w * bytes : w;
+    const uint32_t yRows = tile ? frameCopy.h : h < view.plane[0].height ? h : uint32_t(view.plane[0].height);
+    const uint32_t uvInRows = tile ? frameCopy.h / 2 : h / 2 < view.plane[1].height ? h / 2 : uint32_t(view.plane[1].height);
+    const uint64_t yStart = tile ? uint64_t(frameCopy.y) * view.plane[0].bytesPerRow + frameCopy.x * bytes : 0;
+    const uint64_t uvStart = tile ? uint64_t(frameCopy.y / 2) * view.plane[1].bytesPerRow + frameCopy.x * bytes : 0;
     auto planeFits = [&](uint64_t offset, uint64_t bpr, uint32_t rows) {
-        if (!rows || bpr < w || view.size < w) return false;
-        if (rows > 1 && bpr > (view.size - w) / (rows - 1)) return false;
-        return offset <= view.size - (uint64_t(rows - 1) * bpr + w);
+        if (!rows || bpr < partW || view.size < partW) return false;
+        if (rows > 1 && bpr > (view.size - partW) / (rows - 1)) return false;
+        return offset <= view.size - (uint64_t(rows - 1) * bpr + partW);
     };
     const bool formatOk = validFmt && view.planes == 2 &&
-                          planeFits(view.plane[0].offset, view.plane[0].bytesPerRow, yRows) &&
-                          planeFits(view.plane[1].offset, view.plane[1].bytesPerRow, uvInRows);
+                          planeFits(view.plane[0].offset + yStart, view.plane[0].bytesPerRow, yRows) &&
+                          planeFits(view.plane[1].offset + uvStart, view.plane[1].bytesPerRow, uvInRows);
     bool copied = false;
     if (formatOk && need <= out.length) {
         IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);
         IOMemoryMap *map = memory && memory->prepare() == kIOReturnSuccess ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
         const uint8_t *surface = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
-        if (surface) {
+        if (surface && tile) {
+            // `unit` bytes a sample (a chroma pair): the part, then its last sample to the row's end, then its last row downwards.
+            auto copyPlane = [&](uint8_t *to, const uint8_t *from, uint64_t bpr, uint32_t rows, uint32_t allRows, uint32_t unit) {
+                for (uint32_t y = 0; y < allRows; ++y) {
+                    uint8_t *dst = to + uint64_t(y) * stride;
+                    if (y >= rows) { memcpy(dst, to + uint64_t(rows - 1) * stride, stride); continue; }
+                    memcpy(dst, from + y * bpr, partW);
+                    for (uint32_t x = partW; x + unit <= stride; x += unit) memcpy(dst + x, dst + partW - unit, unit);
+                }
+            };
+            copyPlane(out.bytes, surface + view.plane[0].offset + yStart, view.plane[0].bytesPerRow, yRows, scanline, bytes);
+            copyPlane(out.bytes + yBytes, surface + view.plane[1].offset + uvStart, view.plane[1].bytesPerRow, uvInRows, uvRows, 2 * bytes);
+            copied = true;
+        } else if (surface) {
             for (uint32_t y = 0; y < yRows; ++y) {
                 uint8_t *dst = out.bytes + uint64_t(y) * stride;
                 memcpy(dst, surface + view.plane[0].offset + y * view.plane[0].bytesPerRow, w);
@@ -2549,7 +2624,7 @@ bool feedFrame(Session *s) {
 // The frame given with this time stamp, which the device hands back with what it coded.
 Session::Frame *findFrame(Session *s, int64_t stamp) {
     for (unsigned i = s->frameTail; i != s->frameHead; ++i) {
-        Session::Frame &f = s->frames[i % 64];
+        Session::Frame &f = s->frames[i % Session::FrameRing];
 #ifdef QCOM_IRIS_ENABLE_ENCODER
         if (f.frame != INT64_MIN && f.stamp == stamp) return &f;
 #else
@@ -2563,7 +2638,7 @@ Session::Frame *findFrame(Session *s, int64_t stamp) {
 void retireFrame(Session *s, Session::Frame *f) {
     IOLockLock(s->lock);
     f->frame = INT64_MIN;
-    while (s->frameTail != s->frameHead && s->frames[s->frameTail % 64].frame == INT64_MIN) ++s->frameTail;
+    while (s->frameTail != s->frameHead && s->frames[s->frameTail % Session::FrameRing].frame == INT64_MIN) ++s->frameTail;
     IOLockUnlock(s->lock);
 }
 
@@ -2625,6 +2700,11 @@ void handleCoded(Session *s, unsigned index, uint32_t bytesused, uint32_t flags,
     if (picture && !f) failed(86, int32_t(frame));
     if (f) {
         if (!s->describedToGuest) s->describedToGuest = describeToGuest(s);
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+        // A picture of a grid is decoded alone: one that refers to another is no tile.
+        if (s->tiles && (!key || !s->describedToGuest)) emitEncoded(s, *f, nullptr, 0, false, -12912);
+        else
+#endif
         emitEncoded(s, *f, avcc, avccSize, key, 0);
         retireFrame(s, f);
     }
@@ -2645,7 +2725,7 @@ int encoderCommand(Session *s, uint32_t command) {
 void answerEncodeFinish(Session *s) {
     if (!s->finishWanted) return;
     bool fedAll = true;
-    for (unsigned i = s->frameTail; i != s->frameHead; ++i) if (!s->frames[i % 64].fed) fedAll = false;
+    for (unsigned i = s->frameTail; i != s->frameHead; ++i) if (!s->frames[i % Session::FrameRing].fed) fedAll = false;
     const bool pending = s->frameTail != s->frameHead;
     if (pending && fedAll && !s->draining && mach_absolute_time() < s->finishDeadline) {
         s->draining = true;
@@ -2657,7 +2737,7 @@ void answerEncodeFinish(Session *s) {
     }
     if (pending && mach_absolute_time() < s->finishDeadline) return;
     while (s->frameTail != s->frameHead) {
-        Session::Frame f = s->frames[s->frameTail % 64];
+        Session::Frame f = s->frames[s->frameTail % Session::FrameRing];
         ++s->frameTail;
         if (f.frame == INT64_MIN) continue;
         IOLockUnlock(s->lock);
@@ -2673,8 +2753,13 @@ void answerEncodeFinish(Session *s) {
     memcpy(h.uuid, s->uuid, 16);
     h.request = s->finishRequest;
     s->finishWanted = false;
+    int32_t error = 0;
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    if (s->tiles && (s->tileLost || s->encFailed)) error = -12912;   // kVTVideoEncoderMalfunctionErr
+    s->tileLost = false;
+#endif
     IOLockUnlock(s->lock);
-    replyStatus(s->client, h, 0);
+    replyStatus(s->client, h, error);
     IOLockLock(s->lock);
 }
 
@@ -2757,6 +2842,30 @@ void encoderPixelBufferAttributes(Session *s) {
     const int values[6] = {p->integer(s->width), p->integer(s->height), p->array(&format, 1), p->integer(64), p->integer(64),
                            p->dict(nullptr, nullptr, 0)};
 #endif
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    if (s->tiles) {
+        // TEsa: the pixel buffers tiles are taken from, whatever their size.
+        const int attributes = p->dict(keys + 2, values + 2, 4);
+        Writer w(buffer, sizeof buffer);
+        w.header(cc("TEsa"), FlagHostRequest, s->uuid, __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED));
+        w.s32x2(cc(",twh"), int32_t(s->width), int32_t(s->height));
+        w.plist(cc(",pba"), *p, attributes);
+        sendToGuest(s->client, w, buffer);
+        delete p;
+        // TEsr, one way: a tile starts at a chroma sample, and its part lies within the pixel buffer.
+        p = new Plist();
+        if (!p) return;
+        const int names[3] = {p->string("HorizontalOffsetAlignment"), p->string("VerticalOffsetAlignment"), p->string("EncoderSupportsSourcePadding")};
+        const int needs[3] = {p->integer(2), p->integer(2), p->boolean(false)};
+        const int requirements = p->dict(names, needs, 3);
+        Writer r(buffer, sizeof buffer);
+        r.header(cc("TEsr"), 0, s->uuid, 0);
+        r.plist(cc(",ter"), *p, requirements);
+        sendToGuest(s->client, r, buffer);
+        delete p;
+        return;
+    }
+#endif
     const int attributes = p->dict(keys, values, 6);
     Writer w(buffer, sizeof buffer);
     w.header(cc("Epba"), FlagHostRequest, s->uuid, __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED));
@@ -2765,16 +2874,21 @@ void encoderPixelBufferAttributes(Session *s) {
     delete p;
 }
 
-// esta: the encoder's iris media session, its queues started by the worker at the first frame (startEncoderQueues).
-int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
+// esta (ests, a tile session): the encoder's iris media session, its queues started by the worker at the first frame (startEncoderQueues).
+int startEncoder(Session *s, const uint8_t *m, uint32_t n, bool tiles = false) {
     if (!VtEncoder) return -12906;
     Param size;
-    if (!param(m, n, cc(",vdi"), size) || size.size < 8) return -12902;
+    if (!param(m, n, tiles ? cc(",twh") : cc(",vdi"), size) || size.size < 8) return -12902;
+    if (tiles && !hevcSession(s)) return -12906;
     const uint32_t width = be32(size.value), height = be32(size.value + 4);
     if (!width || !height || (width & 1) || (height & 1)) return -12902;
     teardown(s);
     s->width = width;
     s->height = height;
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    s->tiles = tiles;
+    s->tileLost = false;
+#endif
     s->spsSize = s->ppsSize = s->vpsSize = 0;
     s->describedToGuest = false;
     s->device = encoderDevice();
@@ -2812,12 +2926,14 @@ int64_t timeNs(const uint8_t *time) {
     return value / scale * 1000000000 + value % scale * 1000000000 / scale;
 }
 
-// efrm: the frame's IOSurface looked up on the guest's thread, the copy left to the worker.
+// efrm (etil, a tile): the frame's IOSurface looked up on the guest's thread, the copy left to the worker.
 int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount) {
     if (!VtEncoder) return -12903;
     int64_t frame = 0;
     Param pts, duration, uuid;
-    if (!s->workerRunning || !surfaceCount || !paramS64(m, n, cc(",frm"), frame) || !param(m, n, cc(",pts"), pts) || pts.size < 24 ||
+    const bool tile = s->tileSession();
+    if (!s->workerRunning || !surfaceCount || !paramS64(m, n, tile ? cc(",til") : cc(",frm"), frame) ||
+        (!tile && (!param(m, n, cc(",pts"), pts) || pts.size < 24)) ||
         !param(m, n, cc(",uui"), uuid) || uuid.size < 16) return -12902;
     SurfaceView view;
     bool surface = false;
@@ -2859,7 +2975,7 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
                 for (; victim < s->knownCount; ++victim) {
                     bool busy = false;
                     for (unsigned fi = s->frameTail; fi != s->frameHead; ++fi) {
-                        const Session::Frame &qf = s->frames[fi % 64];
+                        const Session::Frame &qf = s->frames[fi % Session::FrameRing];
                         if (qf.frame != INT64_MIN && !qf.fed && qf.view.id == s->known[victim].id) { busy = true; break; }
                     }
                     if (!busy) break;
@@ -2884,9 +3000,31 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
             int64_t value;
             if (!strcmp(name, "EncoderForceKeyframe") && plistNodeFixed(props.value, props.size, off, value)) forceKey = value != 0;   // kVTEncodeFrameOptionKey_ForceKeyFrame
         });
+    uint32_t part[4] = {};   // x, y, width, height
+    if (tile) {
+        Param offset, size;
+        forceKey = true;
+        bool good = param(m, n, cc(",tio"), offset) && offset.size >= 8 && param(m, n, cc(",tia"), size) && size.size >= 8;
+        if (good) {
+            part[0] = be32(offset.value); part[1] = be32(offset.value + 4); part[2] = be32(size.value); part[3] = be32(size.value + 4);
+            // Whole chroma samples of a part that lies in the surface and fills the tile at most.
+            good = !((part[0] | part[1] | part[2] | part[3]) & 1) && part[2] && part[3] && part[2] <= s->width && part[3] <= s->height &&
+                   view.planes == 2 && part[0] < view.plane[0].width && part[2] <= view.plane[0].width - part[0] &&
+                   part[1] < view.plane[0].height && part[3] <= view.plane[0].height - part[1];
+        }
+        if (!good) {
+            trace("encoder tile %u,%u %ux%u of %llux%llu", part[0], part[1], part[2], part[3], view.plane[0].width, view.plane[0].height);
+            if (releaseAfterFeed) {
+                IOLockLock(s->surfaceLock);
+                releaseSurface(s->surfaces, view.id);
+                IOLockUnlock(s->surfaceLock);
+            }
+            return -12902;
+        }
+    }
     IOLockLock(s->lock);
     if (s->encLastStamp < 0) s->encTenBit = tenBitFormat(view.format);
-    if (s->frameHead - s->frameTail >= 64) {
+    if (s->frameHead - s->frameTail >= (tile ? Session::FrameRing : 64)) {
         IOLockUnlock(s->lock);
         if (releaseAfterFeed) {
             IOLockLock(s->surfaceLock);
@@ -2896,17 +3034,19 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
         failed(98, 0);
         return -12911;
     }
-    Session::Frame &f = s->frames[s->frameHead++ % 64];
+    Session::Frame &f = s->frames[s->frameHead++ % Session::FrameRing];
     f.frame = frame;
     memcpy(f.uuid, uuid.value, 16);
-    memcpy(f.pts, pts.value, 24);
-    if (param(m, n, cc(",dur"), duration) && duration.size >= 24) memcpy(f.duration, duration.value, 24);
+    if (tile) memset(f.pts, 0, 24);   // a tile has no time: kCMTimeInvalid
+    else memcpy(f.pts, pts.value, 24);
+    if (!tile && param(m, n, cc(",dur"), duration) && duration.size >= 24) memcpy(f.duration, duration.value, 24);
     else memset(f.duration, 0, 24);
     f.view = view;
     f.fed = false;
     f.forceKey = forceKey;
     f.releaseAfterFeed = releaseAfterFeed;
-    f.stamp = timeNs(pts.value);
+    f.x = part[0]; f.y = part[1]; f.w = part[2]; f.h = part[3];
+    f.stamp = tile ? -1 : timeNs(pts.value);
     if (f.stamp <= s->encLastStamp) f.stamp = s->encLastStamp + 1;
     s->encLastStamp = f.stamp;
     IOLockUnlock(s->lock);
@@ -2924,7 +3064,7 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     if (!surface) { failed(97, int32_t(surfaces[0])); return -12902; }
     IOLockLock(s->lock);
     if (s->frameHead - s->frameTail >= 64) { IOLockUnlock(s->lock); failed(98, 0); return -12911; }
-    Session::Frame &f = s->frames[s->frameHead++ % 64];
+    Session::Frame &f = s->frames[s->frameHead++ % Session::FrameRing];
     f.frame = frame;
     memcpy(f.uuid, uuid.value, 16);
     memcpy(f.pts, pts.value, 24);
@@ -3062,12 +3202,12 @@ void supportedProperties(Client *c, const Header &h) {
                 "H264_Main_4_2", "H264_Main_5_0", "H264_Main_5_1", "H264_Main_5_2", "H264_Main_AutoLevel", "H264_High_3_0", "H264_High_3_1",
                 "H264_High_3_2", "H264_High_4_0", "H264_High_4_1", "H264_High_4_2", "H264_High_5_0", "H264_High_5_1", "H264_High_5_2",
                 "H264_High_AutoLevel", "H264_ConstrainedHigh_AutoLevel"};
-            static const char *const hevc[] = {"HEVC_Main_AutoLevel", "HEVC_Main10_AutoLevel"};
+            static const char *const hevc[] = {"HEVC_Main_AutoLevel", "HEVC_Main10_AutoLevel", "HEVC_MainStill_AutoLevel"};   // the last a tile session's
             static const char *const entropy[] = {"CAVLC", "CABAC"};
-            for (unsigned i = 0; i < PropCount; ++i) {
+            for (unsigned i = 0; i < propertyCount(s); ++i) {
                 if (i == PropH264EntropyMode && hevcSession(s)) continue;
                 names[count] = p->string(EncoderProperties[i].name);
-                values[count++] = i == PropProfileLevel ? (hevcSession(s) ? enumerated(hevc, sizeof hevc / sizeof hevc[0]) : enumerated(h264, sizeof h264 / sizeof h264[0]))
+                values[count++] = i == PropProfileLevel ? (hevcSession(s) ? enumerated(hevc, s->tiles ? 3 : 2) : enumerated(h264, sizeof h264 / sizeof h264[0]))
                                   : i == PropH264EntropyMode ? enumerated(entropy, 2)
                                   : i >= PropColorPrimaries && i <= PropYCbCrMatrix ? colors(i)
                                   : EncoderProperties[i].type == 'b' ? booleans : numbers;
@@ -3981,6 +4121,18 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
     case cc("eset"): replyStatus(c, h, s && s->encoder ? setEncoderProperty(s, m, n) : -12903); break;
     case cc("emul"): replyStatus(c, h, s && s->encoder ? setEncoderProperties(s, m, n) : -12903); break;
     case cc("epfr"): replyStatus(c, h, 0); break;
+    case cc("ests"): replyStatus(c, h, s && s->encoder ? startEncoder(s, m, n, true) : -12903); break;
+    case cc("epti"): replyStatus(c, h, s && s->tiles && s->workerRunning ? 0 : -12903); break;
+    case cc("etil"): {
+        const int error = s && s->tiles ? queueEncodeFrame(s, m, n, surfaces, surfaceCount) : -12903;
+        uint8_t buffer[128];
+        Writer w(buffer, sizeof buffer);
+        w.header(h.type, FlagReply, h.uuid, h.request);
+        w.s32(cc(",err"), error);
+        w.u32(cc(",efl"), 1);   // kVTEncodeInfo_Asynchronous
+        sendToGuest(c, w, buffer);
+        break;
+    }
 #else
     case cc("eset"): case cc("emul"): case cc("epfr"):
         replyStatus(c, h, 0);
@@ -3988,7 +4140,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
 #endif
     case cc("esta"): replyStatus(c, h, s ? startEncoder(s, m, n) : -12903); break;
     case cc("efrm"): {
-        const int error = s ? queueEncodeFrame(s, m, n, surfaces, surfaceCount) : -12903;
+        const int error = s && !s->tileSession() ? queueEncodeFrame(s, m, n, surfaces, surfaceCount) : -12903;
         uint8_t buffer[128];
         Writer w(buffer, sizeof buffer);
         w.header(h.type, FlagReply, h.uuid, h.request);
@@ -3998,8 +4150,10 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         break;
     }
 #ifdef QCOM_IRIS_ENABLE_ENCODER
-    case cc("ecfr"): case cc("efin"):
-        if (s && s->workerRunning) {
+    case cc("ecfr"): case cc("efin"): case cc("ecti"):
+        if (h.type == cc("ecti") && !(s && s->tiles && s->workerRunning)) {
+            replyStatus(c, h, -12903);
+        } else if (s && s->workerRunning) {
             IOLockLock(s->lock);
             s->finishWanted = true;
             s->finishRequest = h.request;

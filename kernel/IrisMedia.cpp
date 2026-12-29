@@ -38,7 +38,7 @@ enum : uint32_t {
     CidHevcMinQp = 0x00990b58, CidHevcMaxQp = 0x00990b59, CidHevcIFrameQp = 0x00990b5a, CidHevcPFrameQp = 0x00990b5b,
     CidHevcBFrameQp = 0x00990b5c, CidHevcHierCodingType = 0x00990b5e, CidHevcHierCodingLayer = 0x00990b5f,
     CidHevcProfile = 0x00990b67, CidHevcLevel = 0x00990b68,
-    CidPrependSpsPpsToIdr = 0x00990b84, CidFrameSkipMode = 0x00990b86,
+    CidPrependSpsPpsToIdr = 0x00990b84, CidConstantQuality = 0x00990b85, CidFrameSkipMode = 0x00990b86,
 #endif
     TypeCaptureMplane = 9, TypeOutputMplane = 10, MemoryUserPtr = 2,
     EventEos = 2, EventSourceChange = 5,
@@ -566,6 +566,7 @@ bool encControlCap(const Media *m, uint32_t cid, enum qcom_iris_cap *cap) {
     case CidBitratePeak: *cap = QcomIrisCapBitratePeak; return true;
     case CidBitrateMode: *cap = QcomIrisCapBitrateMode; return true;
     case CidFrameRcEnable: *cap = QcomIrisCapFrameRcEnable; return true;
+    case CidConstantQuality: *cap = QcomIrisCapConstantQuality; return true;
     case CidFrameSkipMode: *cap = QcomIrisCapFrameSkipMode; return true;
     case CidGopSize: *cap = QcomIrisCapGopSize; return true;
     case CidBFrames: *cap = QcomIrisCapBFrame; return true;
