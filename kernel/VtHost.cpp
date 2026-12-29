@@ -55,6 +55,7 @@ using namespace vtwire;
 
 extern "C" {
 
+extern volatile uint32_t iris_media_stats[14];   // IrisMedia.cpp
 int proc_selfpid(void);
 ipc_space_t get_task_ipcspace(task_t task);
 kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
@@ -2444,8 +2445,19 @@ int startEncoderQueues(Session *s, uint32_t format) {
 }
 
 // The session codes nothing more: every frame it holds handed over failed, and queueEncodeFrame refuses the next. The lock held.
+// Tiles the device already has stay until ecti's deadline: it was seen to report an error between two of them and still code the last.
 void failEncoder(Session *s) {
     s->encFailed = true;
+    if (s->tiles) {
+        for (unsigned i = s->frameTail; i != s->frameHead; ++i) {
+            Session::Frame &f = s->frames[i % Session::FrameRing];
+            if (f.frame == INT64_MIN || f.fed) continue;
+            emitEncoded(s, f, nullptr, 0, false, -12912);
+            f.frame = INT64_MIN;
+        }
+        while (s->frameTail != s->frameHead && s->frames[s->frameTail % Session::FrameRing].frame == INT64_MIN) ++s->frameTail;
+        return;
+    }
     while (s->frameTail != s->frameHead) {
         const Session::Frame f = s->frames[s->frameTail++ % Session::FrameRing];
         if (f.frame == INT64_MIN) continue;
@@ -2727,7 +2739,12 @@ void answerEncodeFinish(Session *s) {
     bool fedAll = true;
     for (unsigned i = s->frameTail; i != s->frameHead; ++i) if (!s->frames[i % Session::FrameRing].fed) fedAll = false;
     const bool pending = s->frameTail != s->frameHead;
-    if (pending && fedAll && !s->draining && mach_absolute_time() < s->finishDeadline) {
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    const bool drainable = !s->encFailed;
+#else
+    const bool drainable = true;
+#endif
+    if (pending && fedAll && drainable && !s->draining && mach_absolute_time() < s->finishDeadline) {
         s->draining = true;
         IOLockUnlock(s->lock);
         const int r = encoderCommand(s, EncCmdStop);
@@ -2755,7 +2772,7 @@ void answerEncodeFinish(Session *s) {
     s->finishWanted = false;
     int32_t error = 0;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
-    if (s->tiles && (s->tileLost || s->encFailed)) error = -12912;   // kVTVideoEncoderMalfunctionErr
+    if (s->tiles && s->tileLost) error = -12912;   // kVTVideoEncoderMalfunctionErr
     s->tileLost = false;
 #endif
     IOLockUnlock(s->lock);
@@ -2810,7 +2827,7 @@ void encoderWorkerMain(void *argument, wait_result_t) {
         } else if (e.kind == MediaEvtEvent && e.type == EventEos) {
             endEncodeDrain(s);
         } else if (e.kind == MediaEvtError) {
-            failed(89, 0);
+            failed(89, int32_t(iris_media_stats[5]));   // the device's error, or the command it did not answer with success
 #ifdef QCOM_IRIS_ENABLE_ENCODER
             IOLockLock(s->lock);
             failEncoder(s);

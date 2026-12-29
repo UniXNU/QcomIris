@@ -1153,7 +1153,7 @@ static void frame_flags(const struct qcom_iris_session *s, uint32_t hfi_flags, s
 static void handle_buffer(struct qcom_iris_session *s, const struct qcom_iris_hfi_packet *p)
 {
     if (p->payload_info == HFI_PAYLOAD_NONE) return;
-    if (!qcom_iris_hfi_payload_valid(p)) {fail(s, HFI_ERROR_FATAL); return;}
+    if (!qcom_iris_hfi_payload_valid(p)) {fail(s, p->type); return;}
     /* packets are 4-byte aligned in the queue; the buffer descriptor holds 64-bit fields */
     struct qcom_iris_hfi_buffer copy;
     __builtin_memcpy(&copy, p->payload, sizeof copy);
@@ -1327,7 +1327,7 @@ static void handle_command(struct qcom_iris_session *s, const struct qcom_iris_h
         settings_change(s);
         break;
     case HFI_CMD_DRAIN:
-        if (!(p->flags & HFI_FW_FLAGS_SUCCESS)) {fail(s, HFI_ERROR_FATAL); break;}
+        if (!(p->flags & HFI_FW_FLAGS_SUCCESS)) {fail(s, p->type); break;}
         if (s->sub_state & QcomIrisSubDrain) change_sub_state(s, 0, QcomIrisSubInputPause);
         break;
     default: break;
