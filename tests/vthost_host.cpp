@@ -59,6 +59,11 @@ extern "C" int proc_selfpid(void) { return 4242; }
 static std::atomic<uint32_t> gWriterWaits{0};
 static std::atomic<IOReturn> gWriterResult{kIOReturnSuccess};
 extern "C" IOReturn native_adreno_service_wait_writers(uint64_t, uint32_t) { ++gWriterWaits; return gWriterResult; }
+struct WrittenSurface : OSObject {};
+static std::atomic<uint32_t> gDeviceLocks{0}, gDeviceUnlocks{0};
+extern "C" OSObject *native_legacy_surface_lookup(OSObject *, uint32_t, task_t) { return new WrittenSurface; }
+extern "C" IOReturn native_legacy_surface_device_lock(OSObject *, uint32_t) { ++gDeviceLocks; return kIOReturnSuccess; }
+extern "C" IOReturn native_legacy_surface_device_unlock(OSObject *, uint32_t) { ++gDeviceUnlocks; return kIOReturnSuccess; }
 extern "C" ipc_space_t get_task_ipcspace(task_t) { return reinterpret_cast<ipc_space_t>(0x3); }
 extern "C" kern_return_t mach_port_deallocate(ipc_space_t, mach_port_name_t) { return 0; }
 

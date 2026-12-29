@@ -59,6 +59,11 @@ extern volatile uint32_t iris_media_stats[14];   // IrisMedia.cpp
 int proc_selfpid(void);
 // Adreno740: returns once the submissions made so far that may write the surface whose first page this is have finished.
 IOReturn native_adreno_service_wait_writers(uint64_t first_pa, uint32_t timeout_ms) __attribute__((weak_import));
+// IOSurface's own, where the board binds them: the surface `id` as `task` knows it (retained), and the calls a driver makes
+// before and after its device writes one. The second advances the surface's seed (IOSurfaceGetSeed) unless `options` has bit 0.
+OSObject *native_legacy_surface_lookup(OSObject *root, uint32_t id, task_t task) __attribute__((weak_import));
+IOReturn native_legacy_surface_device_lock(OSObject *surface, uint32_t options) __attribute__((weak_import));
+IOReturn native_legacy_surface_device_unlock(OSObject *surface, uint32_t options) __attribute__((weak_import));
 ipc_space_t get_task_ipcspace(task_t task);
 kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 
@@ -311,6 +316,19 @@ void releaseSurface(IOUserClient *client, uint32_t id) {
 // The answers of a lookup by ID of a surface this client may not look up: iOS 27.0.1 gives kIOReturnBadArgument
 // (0xfffffe000a34beb4), also for a surface the client already knows.
 bool lookupRefused(IOReturn status) { return status == kIOReturnNotPermitted || status == kIOReturnBadArgument; }
+
+// The device is about to write the surface, or has. Users keep copies of a surface by its seed (Metal's RGB texture of a
+// 420v one), so a frame decoded into it without the second call is taken for the surface's previous one. AppleAVD brackets
+// each picture so (24A446, 0xfffffe00086e4de4 and 0xfffffe00086e5c3c).
+void surfaceWrite(task_t task, uint32_t id, bool done) {
+    if (!native_legacy_surface_lookup || !native_legacy_surface_device_lock || !native_legacy_surface_device_unlock) return;
+    IOService *root = surfaceRoot();
+    OSObject *surface = root && id ? native_legacy_surface_lookup(root, id, task) : nullptr;
+    if (!surface) { failed(84, int32_t(id)); return; }
+    if (done) native_legacy_surface_device_unlock(surface, 0);
+    else native_legacy_surface_device_lock(surface, 0);
+    surface->release();
+}
 
 bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserClient *holder = nullptr,
                    IOReturn *outStatus = nullptr) {
@@ -930,6 +948,7 @@ bool takeSurface(Session *s, unsigned index) {
     }
     // The device writes the pages by DMA, past the guest's caches: whatever lines of them the guest holds dirty (the pool's own
     // clearing, an earlier frame's reader) go to memory now, before the device's frame would be overwritten by their eviction.
+    surfaceWrite(s->client->task, view.id, false);
     memory->performOperation(kIOMemoryIncoherentIOFlush, 0, m.length);
     m.bytes = reinterpret_cast<uint8_t *>(uintptr_t(view.base + view.plane[0].offset));   // echoed by the device, never read here
     memcpy(m.uuid, uuid, 16);
@@ -1102,6 +1121,7 @@ bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused) {
         // Decoded in place: the surface goes as it is, once no line the guest's caches hold of it (prefetched while the device
         // wrote) can stand in for what the device put there.
         if (buffer.memory) buffer.memory->performOperation(kIOMemoryIncoherentIOFlush, 0, buffer.length);
+        surfaceWrite(s->client->task, __atomic_load_n(&buffer.surfaceId, __ATOMIC_ACQUIRE), true);
         const bool sync = syncFrame(s, frame);
         const uint64_t request = __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED);
         Writer e(message, sizeof message);
@@ -1144,7 +1164,9 @@ bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused) {
         // The VPU wrote the picture past this CPU's caches: the lines an earlier frame's copy left over the buffer are dropped
         // before it is read.
         if (buffer.buffer) buffer.buffer->performOperation(kIOMemoryIncoherentIOFlush, 0, bytesused);
+        surfaceWrite(s->client->task, surface.id, false);
         copyFrame(s, buffer, surface);
+        surfaceWrite(s->client->task, surface.id, true);
     }
     // Demt: the frame, decoded into that pixel buffer.
     const bool sync = syncFrame(s, frame);
