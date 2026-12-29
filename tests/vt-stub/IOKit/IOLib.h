@@ -27,6 +27,7 @@ enum : IOReturn {
     kIOReturnNotFound = -536870160,
     kIOReturnBadArgument = -536870206,
     kIOReturnNotPermitted = -536870174,
+    kIOReturnBusy = -536870187,
     kIOReturnTimeout = -536870186,
     kIOReturnVMError = -536870200,
 };

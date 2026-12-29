@@ -76,6 +76,7 @@ extern "C" int qcom_camera_jpeg_available(void) { return 0; }
 extern "C" int qcom_camera_jpeg_encode(IOMemoryDescriptor *, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, const uint16_t *,
                                        IOMemoryDescriptor *, uint32_t *) { return kIOReturnUnsupported; }
 extern "C" void proc_selfname(char *name, int size) { snprintf(name, size_t(size), "vthost_host"); }
+extern "C" IOReturn native_adreno_service_surface_writers(uint64_t, uint32_t *) { return kIOReturnSuccess; }
 extern "C" ipc_space_t get_task_ipcspace(task_t) { return reinterpret_cast<ipc_space_t>(0x3); }
 extern "C" kern_return_t mach_port_deallocate(ipc_space_t, mach_port_name_t) { return 0; }
 
