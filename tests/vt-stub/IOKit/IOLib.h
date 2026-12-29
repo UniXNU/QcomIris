@@ -16,6 +16,7 @@ typedef uint32_t IOOptionBits;
 typedef uint64_t AbsoluteTime;
 typedef void *task_t;
 typedef void *ipc_space_t;
+typedef uint64_t IOByteCount;
 typedef uint32_t mach_port_name_t;
 
 enum : IOReturn {
@@ -23,6 +24,8 @@ enum : IOReturn {
     kIOReturnNoMemory = -536870211,
     kIOReturnBadArgument = -536870206,
     kIOReturnNotPermitted = -536870174,
+    kIOReturnTimeout = -536870186,
+    kIOReturnVMError = -536870200,
 };
 enum : IOOptionBits {
     kIODirectionOut = 1,
@@ -30,6 +33,7 @@ enum : IOOptionBits {
     kIOMemoryPageable = 0x100,
     kIOMemoryPhysicallyContiguous = 0x200,
     kIOMapAnywhere = 0x1,
+    kIOMemoryMapperNone = 0x800,
 };
 enum { kIOMemoryIncoherentIOFlush = 1, kMillisecondScale = 1000000 };
 
@@ -42,6 +46,7 @@ static inline void IOFree(void *p, size_t) { free(p); }
 static inline void IOSleep(unsigned ms) { usleep(ms * 1000u); }
 static inline void IOLog(const char *, ...) {}
 
+static inline void absolutetime_to_nanoseconds(uint64_t time, uint64_t *ns) { *ns = time; }
 static inline uint64_t mach_absolute_time(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

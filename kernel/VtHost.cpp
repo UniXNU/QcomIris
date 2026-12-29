@@ -57,6 +57,8 @@ extern "C" {
 
 extern volatile uint32_t iris_media_stats[14];   // IrisMedia.cpp
 int proc_selfpid(void);
+// Adreno740: returns once the submissions made so far that may write the surface whose first page this is have finished.
+IOReturn native_adreno_service_wait_writers(uint64_t first_pa, uint32_t timeout_ms) __attribute__((weak_import));
 ipc_space_t get_task_ipcspace(task_t task);
 kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 
@@ -542,6 +544,7 @@ struct Session {
     bool encFailed = false;   // the device refused to start or failed: no frame of the session will be coded
     bool tiles = false;       // a tile session (ests): each frame a tile of a picture, coded on its own
     bool tileLost = false;    // a tile given since the last ecti was not coded, which ecti's answer tells
+    uint32_t readySurface = 0;   // the picture's surface, its GPU writers waited for (waitForWriters); epti clears it
 #endif
 
     // The host's own requests to the guest (Dbuf, Demt) and the guest's replies to them.
@@ -2471,6 +2474,35 @@ void failEncoder(Session *s) {
     }
 }
 #endif
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+// The mean of 64x64 luma samples of a surface's first plane, times 256. For the log only.
+uint32_t meanLuma(const uint8_t *surface, const SurfaceView &view, uint32_t bytes) {
+    const auto &p = view.plane[0];
+    if (p.width < 64 || p.height < 64 || p.offset > view.size || p.bytesPerRow < p.width * bytes ||
+        p.bytesPerRow > (view.size - p.offset) / p.height) return 0;
+    uint64_t sum = 0;
+    for (uint32_t y = 0; y < 64; ++y)
+        for (uint32_t x = 0; x < 64; ++x)
+            sum += surface[p.offset + y * (p.height / 64) * p.bytesPerRow + (x * (p.width / 64) + 1) * bytes - 1];
+    return uint32_t(sum / 16);
+}
+
+// A picture comes when its GPU work is scheduled, not when it is done: the encoder waits for the surface. Apple's does so through
+// the surface's IOFence (AppleAVE2 0xfffffe0008878b14); the GPU driver here keeps the writers of each surface by its first page.
+// A second at most, the limit of IOSurface's own blocking wait, which ends in kIOReturnTimeout (0xfffffe000a3478e0, 24A446).
+constexpr uint32_t SurfaceWaitMs = 1000;
+IOReturn waitForWriters(IOMemoryDescriptor *memory, const SurfaceView &view) {
+    if (!&native_adreno_service_wait_writers) return kIOReturnSuccess;
+    IOByteCount run = 0;
+    const uint64_t first = memory->getPhysicalSegment(0, &run, kIOMemoryMapperNone);
+    if (!first) return kIOReturnVMError;
+    const IOReturn status = native_adreno_service_wait_writers(first & ~4095ull, SurfaceWaitMs);
+    // The GPU's writes went past the CPU's caches; its driver drops the stale lines when it retires the work, which may come later.
+    if (status == kIOReturnSuccess) memory->performOperation(kIOMemoryIncoherentIOFlush, 0, view.size);
+    return status;
+}
+#endif
+
 // The oldest frame not yet fed, into a free OUTPUT buffer as tightly packed NV12 (the lock held, released for the copy).
 bool feedFrame(Session *s) {
 #ifdef QCOM_IRIS_ENABLE_ENCODER
@@ -2534,11 +2566,24 @@ bool feedFrame(Session *s) {
     const bool formatOk = validFmt && view.planes == 2 &&
                           planeFits(view.plane[0].offset + yStart, view.plane[0].bytesPerRow, yRows) &&
                           planeFits(view.plane[1].offset + uvStart, view.plane[1].bytesPerRow, uvInRows);
-    bool copied = false;
+    bool copied = false, notReady = false;
     if (formatOk && need <= out.length) {
         IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);
         IOMemoryMap *map = memory && memory->prepare() == kIOReturnSuccess ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
         const uint8_t *surface = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
+        if (surface && tile && s->readySurface != view.id) {
+            const uint64_t began = mach_absolute_time();
+            const uint32_t before = meanLuma(surface, view, bytes);
+            const IOReturn status = waitForWriters(memory, view);
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+            IOLog("vt %u surface %#x %llux%llu: waited %u us, %#x, luma %u then %u of 65280\n", s->v4l2, view.id, view.plane[0].width,
+                  view.plane[0].height, uint32_t(ns / 1000), status, before, meanLuma(surface, view, bytes));
+            IOLog("vt %u surface %#x: %llu bytes, rows of %llu at %llu, chroma %llu at %llu\n", s->v4l2, view.id, view.size,
+                  view.plane[0].bytesPerRow, view.plane[0].offset, view.plane[1].bytesPerRow, view.plane[1].offset);
+            if (status) { failed(79, status); notReady = true; surface = nullptr; }
+            else s->readySurface = view.id;
+        }
         if (surface && tile) {
             // `unit` bytes a sample (a chroma pair): the part, then its last sample to the row's end, then its last row downwards.
             auto copyPlane = [&](uint8_t *to, const uint8_t *from, uint64_t bpr, uint32_t rows, uint32_t allRows, uint32_t unit) {
@@ -2576,11 +2621,12 @@ bool feedFrame(Session *s) {
         IOLockUnlock(s->surfaceLock);
     }
     if (!copied) {
-        failed(84, formatOk ? int32_t(need) : int32_t(view.format));
-        emitEncoded(s, frameCopy, nullptr, 0, false, -12902);
+        if (!notReady) failed(84, formatOk ? int32_t(need) : int32_t(view.format));
+        emitEncoded(s, frameCopy, nullptr, 0, false, notReady ? -12912 : -12902);
         retireFrame(s, f);
         IOLockLock(s->lock);
         out.queued = false;
+        if (notReady) failEncoder(s);   // no further second for each tile of the picture
         return true;
     }
     if (needRangeChange) {
@@ -4143,7 +4189,16 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
     case cc("emul"): replyStatus(c, h, s && s->encoder ? setEncoderProperties(s, m, n) : -12903); break;
     case cc("epfr"): replyStatus(c, h, 0); break;
     case cc("ests"): replyStatus(c, h, s && s->encoder ? startEncoder(s, m, n, true) : -12903); break;
-    case cc("epti"): replyStatus(c, h, s && s->tiles && s->workerRunning ? 0 : -12903); break;
+    case cc("epti"):
+        if (s && s->tiles && s->workerRunning) {
+            IOLockLock(s->lock);
+            s->readySurface = 0;   // the next picture may come in the same surface
+            IOLockUnlock(s->lock);
+            replyStatus(c, h, 0);
+        } else {
+            replyStatus(c, h, -12903);
+        }
+        break;
     case cc("etil"): {
         const int error = s && s->tiles ? queueEncodeFrame(s, m, n, surfaces, surfaceCount) : -12903;
         uint8_t buffer[128];

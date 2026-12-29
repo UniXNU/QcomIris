@@ -26,6 +26,7 @@ public:
     IOReturn complete() { return kIOReturnSuccess; }
     void retain() { ++refs; }
     void release() { if (--refs == 0) delete this; }
+    uint64_t getPhysicalSegment(uint64_t offset, IOByteCount *run, IOOptionBits) { *run = length - offset; return uintptr_t(backing) + offset; }
     int performOperation(int, uint64_t, uint64_t bytes) { ++flushes; flushed += bytes; return 0; }
     IOMemoryMap *createMappingInTask(task_t, uint64_t, IOOptionBits) {
         IOMemoryMap *m = new IOMemoryMap();
