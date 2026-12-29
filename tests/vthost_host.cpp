@@ -56,9 +56,7 @@ extern volatile uint32_t iris_media_stats[14];
 task_t kernel_task = reinterpret_cast<task_t>(0x1);
 task_t current_task(void) { return reinterpret_cast<task_t>(0x2); }
 extern "C" int proc_selfpid(void) { return 4242; }
-static std::atomic<uint32_t> gWriterWaits{0};
-static std::atomic<IOReturn> gWriterResult{kIOReturnSuccess};
-extern "C" IOReturn native_adreno_service_wait_writers(uint64_t, uint32_t) { ++gWriterWaits; return gWriterResult; }
+extern "C" IOReturn native_adreno_service_surface_writers(uint64_t, uint32_t *) { return kIOReturnSuccess; }
 extern "C" ipc_space_t get_task_ipcspace(task_t) { return reinterpret_cast<ipc_space_t>(0x3); }
 extern "C" kern_return_t mach_port_deallocate(ipc_space_t, mach_port_name_t) { return 0; }
 

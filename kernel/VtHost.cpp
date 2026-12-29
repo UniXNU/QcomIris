@@ -57,8 +57,8 @@ extern "C" {
 
 extern volatile uint32_t iris_media_stats[14];   // IrisMedia.cpp
 int proc_selfpid(void);
-// Adreno740: returns once the submissions made so far that may write the surface whose first page this is have finished.
-IOReturn native_adreno_service_wait_writers(uint64_t first_pa, uint32_t timeout_ms) __attribute__((weak_import));
+// Adreno740: kIOReturnBusy while a submission made before the first call (state zero) may still write the surface whose first page this is.
+IOReturn native_adreno_service_surface_writers(uint64_t first_pa, uint32_t state[3]) __attribute__((weak_import));
 ipc_space_t get_task_ipcspace(task_t task);
 kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 
@@ -68,6 +68,8 @@ volatile uint32_t vt_host_frames_dropped;   // handed over as dropped (frame thi
 volatile uint32_t vt_host_frames_skipped;   // of those, never given to the device (a temporal layer above the kept ones)
 volatile uint32_t vt_host_error_stage;
 volatile int32_t vt_host_error_value;
+volatile uint32_t vt_host_writer_waits[12];   // noteWriterWait
+volatile uint32_t vt_host_copies[3];           // a recording's frames copied for the encoder, the time in us, the longest
 volatile uint32_t vt_host_replies, vt_host_unknown, vt_host_last_unknown;
 // The host's last diagnostic lines, a ring of 64 (the kernel's message buffer turns over too fast to keep them).
 #ifdef QCOM_IRIS_HEAP_TABLES
@@ -517,6 +519,11 @@ struct Session {
         bool releaseAfterFeed;
         int64_t stamp;   // the presentation time in nanoseconds, as the device's rate control reads it; each above the last
         uint32_t x, y, w, h;   // a tile's part of the surface (etil); w 0: a frame, the whole surface
+        // Its GPU writers (writersLeft): none are left; one was seen; since when; the surface's first page and the GPU driver's state.
+        bool ready, waited;
+        uint32_t waitUs;
+        uint64_t waitSince, firstPage;
+        uint32_t writers[3];
 #endif
     } frames[FrameRing];
     unsigned frameHead = 0, frameTail = 0;
@@ -544,7 +551,8 @@ struct Session {
     bool encFailed = false;   // the device refused to start or failed: no frame of the session will be coded
     bool tiles = false;       // a tile session (ests): each frame a tile of a picture, coded on its own
     bool tileLost = false;    // a tile given since the last ecti was not coded, which ecti's answer tells
-    uint32_t readySurface = 0;   // the picture's surface, its GPU writers waited for (waitForWriters); epti clears it
+    uint32_t readySurface = 0;   // the picture's surface, which no GPU work writes any more (writersLeft); epti clears it
+    bool writersPending = false;   // the next frame waits for its GPU writers: the worker asks again soon
 #endif
 
     // The host's own requests to the guest (Dbuf, Demt) and the guest's replies to them.
@@ -2476,18 +2484,60 @@ uint32_t meanLuma(const uint8_t *surface, const SurfaceView &view, uint32_t byte
     return uint32_t(sum / 16);
 }
 
-// A picture comes when its GPU work is scheduled, not when it is done: the encoder waits for the surface. Apple's does so through
-// the surface's IOFence (AppleAVE2 0xfffffe0008878b14); the GPU driver here keeps the writers of each surface by its first page.
+// A frame comes when its GPU work is scheduled, not when it is done. Apple's encoder takes a fence of the surface for each one
+// (AppleAVE2 0xfffffe0008878b14, IOSurface's IOFence); the GPU driver here keeps the writers of each surface by its first page. The
+// worker asks and goes on with the device's events while the answer is busy, without a lock another session needs.
 // A second at most, the limit of IOSurface's own blocking wait, which ends in kIOReturnTimeout (0xfffffe000a3478e0, 24A446).
-constexpr uint32_t SurfaceWaitMs = 1000;
-IOReturn waitForWriters(IOMemoryDescriptor *memory, const SurfaceView &view) {
-    if (!&native_adreno_service_wait_writers) return kIOReturnSuccess;
-    IOByteCount run = 0;
-    const uint64_t first = memory->getPhysicalSegment(0, &run, kIOMemoryMapperNone);
-    if (!first) return kIOReturnVMError;
-    const IOReturn status = native_adreno_service_wait_writers(first & ~4095ull, SurfaceWaitMs);
-    // The GPU's writes went past the CPU's caches; its driver drops the stale lines when it retires the work, which may come later.
-    if (status == kIOReturnSuccess) memory->performOperation(kIOMemoryIncoherentIOFlush, 0, view.size);
+constexpr uint32_t SurfaceWaitMs = 1000, SurfacePollMs = 1;
+
+// Counters of the frames of recordings (hw.fuxi_video): asked for, found with a writer, the waits' sum and longest (us), given up;
+// then the waits below 1, 2, 4, 8 and 16 ms and the longer ones, and those a submission caused that did not say what it writes.
+void noteWriterWait(const Session::Frame &f, uint32_t us, IOReturn status) {
+    volatile uint32_t *n = vt_host_writer_waits;
+    n[0] = n[0] + 1;
+    if (status) n[4] = n[4] + 1;
+    if (!f.waited) return;
+    n[1] = n[1] + 1;
+    n[2] = n[2] + us;
+    if (us > n[3]) n[3] = us;
+    unsigned bucket = 0;
+    while (bucket < 5 && us >= (1000u << bucket)) ++bucket;
+    n[5 + bucket] = n[5 + bucket] + 1;
+    if (f.writers[2]) n[11] = n[11] + 1;
+}
+
+// Whether `f`, the oldest frame not yet fed, can be read: success, kIOReturnBusy or why not. The lock held, released for the question;
+// only this thread takes frames out of the ring.
+IOReturn writersLeft(Session *s, Session::Frame *f) {
+    if (f->ready || !&native_adreno_service_surface_writers) return kIOReturnSuccess;
+    if (f->w && s->readySurface == f->view.id) return kIOReturnSuccess;
+    IOLockUnlock(s->lock);
+    IOReturn status = kIOReturnSuccess;
+    if (!f->firstPage) {
+        f->waitSince = mach_absolute_time();
+        IOMemoryDescriptor *page = IOMemoryDescriptor::withAddressRange(f->view.base, 4096, kIODirectionInOut, s->client->task);
+        if (page && page->prepare() == kIOReturnSuccess) {
+            IOByteCount run = 0;
+            f->firstPage = page->getPhysicalSegment(0, &run, kIOMemoryMapperNone) & ~4095ull;
+            page->complete();
+        }
+        if (page) page->release();
+        if (!f->firstPage) status = kIOReturnVMError;
+    }
+    if (!status) status = native_adreno_service_surface_writers(f->firstPage, f->writers);
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - f->waitSince, &ns);
+    if (status == kIOReturnBusy) {
+        f->waited = true;
+        if (ns >= SurfaceWaitMs * 1000000ull) status = kIOReturnTimeout;
+    }
+    if (status != kIOReturnBusy) {
+        f->ready = true;
+        f->waitUs = f->waited ? uint32_t(ns / 1000) : 0;
+        if (!f->w) noteWriterWait(*f, f->waitUs, status);
+        if (status) failed(79, status);
+    }
+    IOLockLock(s->lock);
     return status;
 }
 #endif
@@ -2513,6 +2563,22 @@ bool feedFrame(Session *s) {
         if (!s->frames[i % Session::FrameRing].fed) { f = &s->frames[i % Session::FrameRing]; break; }
     if (!f) return false;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
+    if (const IOReturn status = writersLeft(s, f)) {
+        if (status == kIOReturnBusy) { s->writersPending = true; return false; }
+        // This frame is dropped with an error and the session goes on; a picture without one of its tiles is none, so all of its fail.
+        const Session::Frame gone = *f;
+        IOLockUnlock(s->lock);
+        if (gone.releaseAfterFeed) {
+            IOLockLock(s->surfaceLock);
+            releaseSurface(s->surfaces, gone.view.id);
+            IOLockUnlock(s->surfaceLock);
+        }
+        emitEncoded(s, gone, nullptr, 0, false, -12912);
+        retireFrame(s, f);
+        IOLockLock(s->lock);
+        if (gone.w) failEncoder(s);
+        return true;
+    }
     const bool validFmt = encoderFormat(s, f->view.format) && tenBitFormat(f->view.format) == s->encTenBit;
     const int32_t frameFullRange = fullRangeFormat(f->view.format) ? 1 : 0;
     const bool needRangeChange = validFmt && s->encFullRange != frameFullRange;
@@ -2555,23 +2621,18 @@ bool feedFrame(Session *s) {
     const bool formatOk = validFmt && view.planes == 2 &&
                           planeFits(view.plane[0].offset + yStart, view.plane[0].bytesPerRow, yRows) &&
                           planeFits(view.plane[1].offset + uvStart, view.plane[1].bytesPerRow, uvInRows);
-    bool copied = false, notReady = false;
+    bool copied = false;
+    const uint64_t copyBegan = mach_absolute_time();
     if (formatOk && need <= out.length) {
         IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);
         IOMemoryMap *map = memory && memory->prepare() == kIOReturnSuccess ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
         const uint8_t *surface = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
         if (surface && tile && s->readySurface != view.id) {
-            const uint64_t began = mach_absolute_time();
-            const uint32_t before = meanLuma(surface, view, bytes);
-            const IOReturn status = waitForWriters(memory, view);
-            uint64_t ns = 0;
-            absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
-            IOLog("vt %u surface %#x %llux%llu: waited %u us, %#x, luma %u then %u of 65280\n", s->v4l2, view.id, view.plane[0].width,
-                  view.plane[0].height, uint32_t(ns / 1000), status, before, meanLuma(surface, view, bytes));
+            IOLog("vt %u surface %#x %llux%llu: waited %u us, luma %u of 65280\n", s->v4l2, view.id, view.plane[0].width,
+                  view.plane[0].height, frameCopy.waitUs, meanLuma(surface, view, bytes));
             IOLog("vt %u surface %#x: %llu bytes, rows of %llu at %llu, chroma %llu at %llu\n", s->v4l2, view.id, view.size,
                   view.plane[0].bytesPerRow, view.plane[0].offset, view.plane[1].bytesPerRow, view.plane[1].offset);
-            if (status) { failed(79, status); notReady = true; surface = nullptr; }
-            else s->readySurface = view.id;
+            s->readySurface = view.id;
         }
         if (surface && tile) {
             // `unit` bytes a sample (a chroma pair): the part, then its last sample to the row's end, then its last row downwards.
@@ -2610,13 +2671,20 @@ bool feedFrame(Session *s) {
         IOLockUnlock(s->surfaceLock);
     }
     if (!copied) {
-        if (!notReady) failed(84, formatOk ? int32_t(need) : int32_t(view.format));
-        emitEncoded(s, frameCopy, nullptr, 0, false, notReady ? -12912 : -12902);
+        failed(84, formatOk ? int32_t(need) : int32_t(view.format));
+        emitEncoded(s, frameCopy, nullptr, 0, false, -12902);
         retireFrame(s, f);
         IOLockLock(s->lock);
         out.queued = false;
-        if (notReady) failEncoder(s);   // no further second for each tile of the picture
         return true;
+    }
+    if (!tile) {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - copyBegan, &ns);
+        const uint32_t us = uint32_t(ns / 1000);
+        vt_host_copies[0] = vt_host_copies[0] + 1;
+        vt_host_copies[1] = vt_host_copies[1] + us;
+        if (us > vt_host_copies[2]) vt_host_copies[2] = us;
     }
     if (needRangeChange) {
         uint32_t type = TypeOutputMplane;
@@ -2831,9 +2899,20 @@ void encoderWorkerMain(void *argument, wait_result_t) {
         IOLockLock(s->lock);
         for (;;) {
             if (s->stopping || s->eventHead != s->eventTail) break;
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+            s->writersPending = false;
+#endif
             if (feedFrame(s)) continue;
             answerEncodeFinish(s);
             if (s->stopping || s->eventHead != s->eventTail) break;
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+            if (s->writersPending) {
+                AbsoluteTime deadline;
+                clock_interval_to_deadline(SurfacePollMs, kMillisecondScale, &deadline);
+                IOLockSleepDeadline(s->lock, &s->events, deadline, THREAD_UNINT);
+                continue;
+            }
+#endif
             if (s->finishWanted) IOLockSleepDeadline(s->lock, &s->events, s->finishDeadline, THREAD_UNINT);
             else IOLockSleep(s->lock, &s->events, THREAD_UNINT);
         }
@@ -3097,6 +3176,10 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     f.forceKey = forceKey;
     f.releaseAfterFeed = releaseAfterFeed;
     f.x = part[0]; f.y = part[1]; f.w = part[2]; f.h = part[3];
+    f.ready = f.waited = false;
+    f.waitUs = 0;
+    f.waitSince = f.firstPage = 0;
+    memset(f.writers, 0, sizeof f.writers);
     f.stamp = tile ? -1 : timeNs(pts.value);
     if (f.stamp <= s->encLastStamp) f.stamp = s->encLastStamp + 1;
     s->encLastStamp = f.stamp;
