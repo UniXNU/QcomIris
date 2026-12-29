@@ -635,7 +635,7 @@ static void fwHandleCmd(const void *message, uint32_t size) {
             uint8_t msg[256];
             struct qcom_iris_hfi_writer w;
             qcom_iris_hfi_begin(&w, msg, sizeof msg, s->session_id, 1);
-            qcom_iris_hfi_add(&w, HFI_CMD_DRAIN, HFI_FW_FLAGS_SUCCESS, HFI_PAYLOAD_NONE, p->port, 0, NULL, 0);
+            qcom_iris_hfi_add(&w, HFI_CMD_DRAIN, fw.encoder ? 0 : HFI_FW_FLAGS_SUCCESS, HFI_PAYLOAD_NONE, p->port, 0, NULL, 0);
             fwDeliver(s, msg, qcom_iris_hfi_size(&w));
             fwProcessPending(s, fw);
             if (!fw.freeOutputs.empty()) {

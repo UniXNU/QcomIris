@@ -1327,7 +1327,9 @@ static void handle_command(struct qcom_iris_session *s, const struct qcom_iris_h
         settings_change(s);
         break;
     case HFI_CMD_DRAIN:
-        if (!(p->flags & HFI_FW_FLAGS_SUCCESS)) {fail(s, p->type); break;}
+        /* The phone's firmware ends an encoder's drain with flags 0 (vpu30_4v.mbn, video-firmware.3.1-be9a510c, 0xba3e4), where the
+         * upstream one sets SUCCESS. msm_vidc takes either (handle_session_drain, venus_hfi_response.c:591). */
+        if (!s->encoder && !(p->flags & HFI_FW_FLAGS_SUCCESS)) {fail(s, p->type); break;}
         if (s->sub_state & QcomIrisSubDrain) change_sub_state(s, 0, QcomIrisSubInputPause);
         break;
     default: break;
