@@ -733,9 +733,19 @@ uint32_t emitAnnexBNal(uint8_t *dst, uint32_t dstCap, const uint8_t *hdr, uint32
     return pos;
 }
 
+struct AvcIdrCand {
+    uint32_t log2MaxFnM4 = 0;
+    uint32_t pocType = 0;
+    uint32_t log2MaxPocM4 = 2;
+    uint32_t bottomFieldPocPresent = 0;
+    uint32_t deblockCtrlPresent = 1;
+    int32_t picInitQpM26 = 0;
+    uint32_t score = 0;
+};
+
 struct AvcSynthParams {
     bool valid = false;
-    bool refinedOnInter = false;
+    bool interVerified = false;
     uint32_t mbW = 0, mbH = 0, cropW = 0, cropH = 0;
     uint32_t chromaFmt = 1, bdLuma = 0, bdChroma = 0;
     uint32_t frameMbsOnly = 1, transform8x8 = 0, cabac = 1;
@@ -746,15 +756,20 @@ struct AvcSynthParams {
     uint32_t log2MaxFnM4 = 0;
     uint32_t pocType = 0;
     uint32_t log2MaxPocM4 = 2;
+    uint32_t bottomFieldPocPresent = 0;
     uint32_t deblockCtrlPresent = 1;
     int32_t picInitQpM26 = 0;
     uint32_t l0DefaultM1 = 0, l1DefaultM1 = 0;
 };
 
-// Solve H.264 IDR slice header parameters against exact bit offset from AppleVideoDecoder
+// Solve H.264 IDR slice header parameters against exact bit offset from AppleVideoDecoder.
+// Collects up to maxCands valid candidates ranked by canonical IDR heuristics (idr_pic_id==0,
+// default marking flags, minimal |pic_init_qp_minus26|), and applies the top candidate to p.
 bool solveAvcIdrHeader(const uint8_t *rbsp, uint32_t rbspLen, uint32_t targetBits,
                        bool cabac, int32_t sliceQpY, uint32_t wantDeblockIdc,
-                       int32_t wantAlpha, int32_t wantBeta, AvcSynthParams &p) {
+                       int32_t wantAlpha, int32_t wantBeta, AvcSynthParams &p,
+                       AvcIdrCand *candsOut, unsigned maxCands, unsigned &candCountOut) {
+    candCountOut = 0;
     BitReader base = {rbsp, rbspLen * 8u, 0, false};
     (void)base.getUE(); // first_mb_in_slice
     const uint32_t st = base.getUE(); // slice_type (2 or 7 for I)
@@ -763,66 +778,243 @@ bool solveAvcIdrHeader(const uint8_t *rbsp, uint32_t rbspLen, uint32_t targetBit
     p.ppsId = ppsId;
     const uint32_t afterPps = base.pos;
 
-    // Candidate order: standard x264/VT defaults first (log2FnM4=0, pocType=0, log2PocM4=2, deblock=1)
     static constexpr uint32_t kFnOrder[] = {0, 1, 2, 3, 4, 5, 6, 8, 7, 9, 10, 11, 12};
     static constexpr uint32_t kPocOrder[] = {2, 0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
     static constexpr uint32_t kPocTypes[] = {0u, 2u};
     for (uint32_t deb = 1u; ; --deb) {
         for (uint32_t pocT : kPocTypes) {
+            const unsigned bfCnt = (pocT == 0u) ? 2u : 1u;
             const unsigned pocCnt = (pocT == 0u) ? 13u : 1u;
-            for (unsigned pi = 0; pi < pocCnt; ++pi) {
-                const uint32_t lPocM4 = (pocT == 0u) ? kPocOrder[pi] : 0u;
-                for (uint32_t lFnM4 : kFnOrder) {
-                    BitReader br = {rbsp, rbspLen * 8u, afterPps, false};
-                    const uint32_t fn = br.getBits(lFnM4 + 4u);
-                    if (br.err || fn != 0u) continue; // IDR always has frame_num == 0
-                    const uint32_t idrId = br.getUE();
-                    if (br.err || idrId > 65535u) continue;
-                    if (pocT == 0u) {
-                        const uint32_t poc = br.getBits(lPocM4 + 4u);
-                        if (br.err || poc != 0u) continue;
-                    }
-                    (void)br.getBits(1u); // no_output_of_prior_pics_flag
-                    (void)br.getBits(1u); // long_term_reference_flag
-                    const int32_t qpDelta = br.getSE();
-                    if (br.err || qpDelta < -51 || qpDelta > 51) continue;
-                    const int32_t initQpM26 = sliceQpY - 26 - qpDelta;
-                    if (initQpM26 < -26 || initQpM26 > 25) continue;
-                    if (deb) {
-                        const uint32_t didc = br.getUE();
-                        if (br.err || didc != wantDeblockIdc) continue;
-                        if (didc != 1u) {
-                            const int32_t a = br.getSE();
-                            const int32_t b = br.getSE();
-                            if (br.err || a != wantAlpha || b != wantBeta) continue;
+            for (unsigned bf = 0; bf < bfCnt; ++bf) {
+                for (unsigned pi = 0; pi < pocCnt; ++pi) {
+                    const uint32_t lPocM4 = (pocT == 0u) ? kPocOrder[pi] : 0u;
+                    for (uint32_t lFnM4 : kFnOrder) {
+                        BitReader br = {rbsp, rbspLen * 8u, afterPps, false};
+                        const uint32_t fn = br.getBits(lFnM4 + 4u);
+                        if (br.err || fn != 0u) continue; // IDR always has frame_num == 0
+                        const uint32_t idrId = br.getUE();
+                        if (br.err || idrId > 65535u) continue;
+                        int32_t dPocBot = 0;
+                        if (pocT == 0u) {
+                            const uint32_t poc = br.getBits(lPocM4 + 4u);
+                            if (br.err || poc != 0u) continue;
+                            if (bf) {
+                                dPocBot = br.getSE();
+                                if (br.err || dPocBot < -256 || dPocBot > 256) continue;
+                            }
                         }
-                    } else if (wantDeblockIdc != 0u || wantAlpha != 0 || wantBeta != 0) {
-                        continue;
-                    }
-                    uint32_t endBit = br.pos;
-                    if (cabac && (endBit & 7u)) {
-                        // CABAC alignment: 1-bits to byte boundary!
-                        bool padOk = true;
-                        while (endBit & 7u) {
-                            if (br.getBits(1u) != 1u) { padOk = false; break; }
-                            ++endBit;
+                        const uint32_t noOut = br.getBits(1u); // no_output_of_prior_pics_flag
+                        const uint32_t ltr = br.getBits(1u);   // long_term_reference_flag
+                        const int32_t qpDelta = br.getSE();
+                        if (br.err || qpDelta < -51 || qpDelta > 51) continue;
+                        const int32_t initQpM26 = sliceQpY - 26 - qpDelta;
+                        if (initQpM26 < -26 || initQpM26 > 25) continue;
+                        if (deb) {
+                            const uint32_t didc = br.getUE();
+                            if (br.err || didc != wantDeblockIdc) continue;
+                            if (didc != 1u) {
+                                const int32_t a = br.getSE();
+                                const int32_t b = br.getSE();
+                                if (br.err || a != wantAlpha || b != wantBeta) continue;
+                            }
+                        } else if (wantDeblockIdc != 0u || wantAlpha != 0 || wantBeta != 0) {
+                            continue;
                         }
-                        if (!padOk || br.err) continue;
-                    }
-                    if (endBit == targetBits) {
-                        p.log2MaxFnM4 = lFnM4;
-                        p.pocType = pocT;
-                        p.log2MaxPocM4 = lPocM4;
-                        p.deblockCtrlPresent = deb;
-                        p.picInitQpM26 = initQpM26;
-                        return true;
+                        uint32_t endBit = br.pos;
+                        if (cabac && (endBit & 7u)) {
+                            // CABAC alignment: 1-bits to byte boundary!
+                            bool padOk = true;
+                            while (endBit & 7u) {
+                                if (br.getBits(1u) != 1u) { padOk = false; break; }
+                                ++endBit;
+                            }
+                            if (!padOk || br.err) continue;
+                        }
+                        if (endBit != targetBits) continue;
+
+                        uint32_t absInit = initQpM26 < 0 ? uint32_t(-initQpM26) : uint32_t(initQpM26);
+                        uint32_t score = absInit * 4u;
+                        if (idrId != 0u) score += 1000u;
+                        if (noOut != 0u || ltr != 0u) score += 200u;
+                        if (bf != 0u && dPocBot != 0) score += 100u;
+                        if (bf != 0u) score += 2u;
+                        if (deb == 0u) score += 1u;
+
+                        AvcIdrCand cand = {lFnM4, pocT, lPocM4, bf, deb, initQpM26, score};
+                        if (candsOut && maxCands > 0u) {
+                            unsigned pos = candCountOut;
+                            if (pos < maxCands) {
+                                candsOut[pos] = cand;
+                                ++candCountOut;
+                            } else if (score < candsOut[maxCands - 1u].score) {
+                                pos = maxCands - 1u;
+                                candsOut[pos] = cand;
+                            } else {
+                                continue;
+                            }
+                            while (pos > 0u && candsOut[pos].score < candsOut[pos - 1u].score) {
+                                AvcIdrCand tmp = candsOut[pos - 1u];
+                                candsOut[pos - 1u] = candsOut[pos];
+                                candsOut[pos] = tmp;
+                                --pos;
+                            }
+                        }
                     }
                 }
             }
         }
         if (deb == 0u) break;
     }
+    if (candCountOut > 0u && candsOut) {
+        p.log2MaxFnM4 = candsOut[0].log2MaxFnM4;
+        p.pocType = candsOut[0].pocType;
+        p.log2MaxPocM4 = candsOut[0].log2MaxPocM4;
+        p.bottomFieldPocPresent = candsOut[0].bottomFieldPocPresent;
+        p.deblockCtrlPresent = candsOut[0].deblockCtrlPresent;
+        p.picInitQpM26 = candsOut[0].picInitQpM26;
+        return true;
+    }
     return false;
+}
+
+// Verify an AvcSynthParams/AvcIdrCand configuration against a non-IDR P/B/I slice header's exact bit length,
+// slice QP, ref_idx counts, cabac_init_idc, and deblocking filter fields from AppleVideoDecoder.
+bool matchAvcInterHeader(const uint8_t *rbsp, uint32_t rbspLen, uint32_t targetBits,
+                         uint32_t nalRefIdc, bool cabac, uint32_t chromaFmt,
+                         uint32_t lFnM4, uint32_t pocType, uint32_t lPocM4, uint32_t bfPoc,
+                         uint32_t deb, int32_t initQpM26, uint32_t wp, uint32_t wbp,
+                         int32_t sliceQpY, uint32_t wantL0, uint32_t wantL1, uint32_t wantCi,
+                         uint32_t wantDebIdc, int32_t wantAlpha, int32_t wantBeta,
+                         bool &outOverrideFlag) {
+    outOverrideFlag = true;
+    BitReader br = {rbsp, rbspLen * 8u, 0, false};
+    (void)br.getUE(); // first_mb_in_slice
+    const uint32_t st = br.getUE();
+    (void)br.getUE(); // pps_id
+    if (br.err || st > 9u) return false;
+    const uint32_t stMod = st % 5u; // 0=P, 1=B, 2=I
+    (void)br.getBits(lFnM4 + 4u); // frame_num
+    if (pocType == 0u) {
+        (void)br.getBits(lPocM4 + 4u); // pic_order_cnt_lsb
+        if (bfPoc) (void)br.getSE();   // delta_pic_order_cnt_bottom
+    }
+    if (stMod == 1u) (void)br.getBits(1u); // direct_spatial_mv_pred_flag
+    if (stMod == 0u || stMod == 1u) {
+        const uint32_t ov = br.getBits(1u);
+        outOverrideFlag = (ov != 0u);
+        if (ov) {
+            const uint32_t l0 = br.getUE();
+            if (br.err || l0 != wantL0) return false;
+            if (stMod == 1u) {
+                const uint32_t l1 = br.getUE();
+                if (br.err || l1 != wantL1) return false;
+            }
+        }
+        // ref_pic_list_modification
+        if (br.getBits(1u)) {
+            for (unsigned k = 0; k < 32u && !br.err; ++k) {
+                const uint32_t op = br.getUE();
+                if (op > 3u) return false;
+                if (op == 3u) break;
+                (void)br.getUE();
+            }
+        }
+        if (stMod == 1u && br.getBits(1u)) {
+            for (unsigned k = 0; k < 32u && !br.err; ++k) {
+                const uint32_t op = br.getUE();
+                if (op > 3u) return false;
+                if (op == 3u) break;
+                (void)br.getUE();
+            }
+        }
+        // pred_weight_table
+        if ((stMod == 0u && wp == 1u) || (stMod == 1u && wbp == 1u)) {
+            (void)br.getUE(); // luma_log2_weight_denom
+            if (chromaFmt != 0u) (void)br.getUE(); // chroma_log2_weight_denom
+            const uint32_t n0 = wantL0 + 1u;
+            for (uint32_t i = 0; i < n0 && !br.err; ++i) {
+                if (br.getBits(1u)) { (void)br.getSE(); (void)br.getSE(); }
+                if (chromaFmt != 0u && br.getBits(1u)) {
+                    (void)br.getSE(); (void)br.getSE(); (void)br.getSE(); (void)br.getSE();
+                }
+            }
+            if (stMod == 1u) {
+                const uint32_t n1 = wantL1 + 1u;
+                for (uint32_t i = 0; i < n1 && !br.err; ++i) {
+                    if (br.getBits(1u)) { (void)br.getSE(); (void)br.getSE(); }
+                    if (chromaFmt != 0u && br.getBits(1u)) {
+                        (void)br.getSE(); (void)br.getSE(); (void)br.getSE(); (void)br.getSE();
+                    }
+                }
+            }
+        }
+    }
+    if (nalRefIdc != 0u) {
+        if (br.getBits(1u)) { // adaptive_ref_pic_marking_mode_flag
+            for (unsigned k = 0; k < 16u && !br.err; ++k) {
+                const uint32_t op = br.getUE();
+                if (op > 6u) return false;
+                if (op == 0u) break;
+                if (op == 1u || op == 3u) (void)br.getUE();
+                if (op == 2u) (void)br.getUE();
+                if (op == 3u || op == 6u) (void)br.getUE();
+                if (op == 4u) (void)br.getUE();
+            }
+        }
+    }
+    if (cabac && stMod != 2u) {
+        const uint32_t ci = br.getUE();
+        if (br.err || ci != wantCi) return false;
+    }
+    const int32_t qpDelta = br.getSE();
+    if (br.err || (initQpM26 + 26 + qpDelta) != sliceQpY) return false;
+    if (deb) {
+        const uint32_t didc = br.getUE();
+        if (br.err || didc != wantDebIdc) return false;
+        if (didc != 1u) {
+            const int32_t a = br.getSE();
+            const int32_t b = br.getSE();
+            if (br.err || a != wantAlpha || b != wantBeta) return false;
+        }
+    } else if (wantDebIdc != 0u || wantAlpha != 0 || wantBeta != 0) {
+        return false;
+    }
+    uint32_t endBit = br.pos;
+    if (cabac && (endBit & 7u)) {
+        while (endBit & 7u) {
+            if (br.getBits(1u) != 1u) return false;
+            ++endBit;
+        }
+    }
+    return !br.err && endBit == targetBits;
+}
+
+uint32_t packH264PpsOnly(const AvcSynthParams &p, uint8_t *out, uint32_t cap) {
+    uint8_t rbsp[128] = {};
+    BitWriter bw = {rbsp, sizeof rbsp, 0, false};
+    bw.putUE(p.ppsId);
+    bw.putUE(0u);                   // seq_parameter_set_id
+    bw.putBits(p.cabac & 1u, 1);
+    bw.putBits(p.bottomFieldPocPresent & 1u, 1);
+    bw.putUE(0u);                   // num_slice_groups_minus1
+    bw.putUE(p.l0DefaultM1);
+    bw.putUE(p.l1DefaultM1);
+    bw.putBits(p.weightedPred & 1u, 1);
+    bw.putBits(p.weightedBipred & 3u, 2);
+    bw.putSE(p.picInitQpM26);
+    bw.putSE(0);                    // pic_init_qs_minus26
+    bw.putSE(p.chromaQpOff);
+    bw.putBits(p.deblockCtrlPresent & 1u, 1);
+    bw.putBits(p.constrainedIntra & 1u, 1);
+    bw.putBits(0u, 1);              // redundant_pic_cnt_present_flag
+    if (p.transform8x8 || p.secondChromaQpOff != p.chromaQpOff) {
+        bw.putBits(p.transform8x8 & 1u, 1);
+        bw.putBits(0u, 1);          // pic_scaling_matrix_present_flag
+        bw.putSE(p.secondChromaQpOff);
+    }
+    bw.finishRbsp();
+    const uint8_t hdr[1] = {0x68u};
+    return emitAnnexBNal(out, cap, hdr, 1u, rbsp, bw.byteLen());
 }
 
 uint32_t packH264ParamSets(const AvcSynthParams &p, uint8_t *out, uint32_t cap) {
@@ -878,35 +1070,9 @@ uint32_t packH264ParamSets(const AvcSynthParams &p, uint8_t *out, uint32_t cap) 
     }
 
     // 2. PPS (NALU header 0x68)
-    {
-        memset(rbsp, 0, sizeof rbsp);
-        BitWriter bw = {rbsp, sizeof rbsp, 0, false};
-        bw.putUE(p.ppsId);
-        bw.putUE(0u);                   // seq_parameter_set_id
-        bw.putBits(p.cabac & 1u, 1);
-        bw.putBits(0u, 1);              // bottom_field_pic_order_in_frame_present_flag
-        bw.putUE(0u);                   // num_slice_groups_minus1
-        bw.putUE(p.l0DefaultM1);
-        bw.putUE(p.l1DefaultM1);
-        bw.putBits(p.weightedPred & 1u, 1);
-        bw.putBits(p.weightedBipred & 3u, 2);
-        bw.putSE(p.picInitQpM26);
-        bw.putSE(0);                    // pic_init_qs_minus26
-        bw.putSE(p.chromaQpOff);
-        bw.putBits(p.deblockCtrlPresent & 1u, 1);
-        bw.putBits(p.constrainedIntra & 1u, 1);
-        bw.putBits(0u, 1);              // redundant_pic_cnt_present_flag
-        if (p.transform8x8 || p.secondChromaQpOff != p.chromaQpOff) {
-            bw.putBits(p.transform8x8 & 1u, 1);
-            bw.putBits(0u, 1);          // pic_scaling_matrix_present_flag
-            bw.putSE(p.secondChromaQpOff);
-        }
-        bw.finishRbsp();
-        const uint8_t hdr[1] = {0x68u};
-        const uint32_t n = emitAnnexBNal(out + total, cap - total, hdr, 1u, rbsp, bw.byteLen());
-        if (!n) return 0;
-        total += n;
-    }
+    const uint32_t ppsN = packH264PpsOnly(p, out + total, cap - total);
+    if (!ppsN) return 0;
+    total += ppsN;
     return total;
 }
 
@@ -1244,6 +1410,10 @@ struct AvdIrisDec {
     unsigned captureCount = 0;
 
     AvcSynthParams avcParams;
+    AvcIdrCand avcCands[16] = {};
+    unsigned avcCandCount = 0;
+    uint8_t *avcIdrAnnexB = nullptr;
+    uint32_t avcIdrAnnexBLen = 0;
     HevcSynthParams hevcParams;
     uint8_t av1SeqHdr[256] = {};
     uint32_t av1SeqHdrLen = 0;
@@ -1578,7 +1748,7 @@ struct AvdIrisDec {
         for (InFlight &f : inFlight) {
             const uint64_t baseTs = (captureStreaming && captureStartedAt > f.outDoneAt) ? captureStartedAt : f.outDoneAt;
             if (f.used && (captureFailed || (f.outputDone && baseTs && now >= baseTs && (now - baseTs) >= thresh)) && doneN < 8u) {
-                doneFns[doneN++] = f.frameNum;
+                if (f.frameNum != 0xffffffffu) doneFns[doneN++] = f.frameNum;
                 f.used = false;
             }
         }
@@ -1640,7 +1810,9 @@ struct AvdIrisDec {
                 const bool matched = popInFlightLocked(fn, targetIosid);
                 IOLockUnlock(sink.lock);
 
-                if (e.bytesused && !(e.flags & BufFlagError) && matched && targetIosid) {
+                if (fn == 0xffffffffu) {
+                    // Internal IDR re-seed after SPS refinement: discard output silently.
+                } else if (e.bytesused && !(e.flags & BufFlagError) && matched && targetIosid) {
                     if (capture[e.index].buffer)
                         capture[e.index].buffer->performOperation(kIOMemoryIncoherentIOFlush, 0, e.bytesused);
                     SurfaceView view = {};
@@ -1654,7 +1826,7 @@ struct AvdIrisDec {
                     avdTrace("AVD cap-skip c=%u fn=%u bu=%u fl=0x%x m=%d ios=%u",
                              avdCodec, fn, e.bytesused, e.flags, matched ? 1 : 0, targetIosid);
                 }
-                if (matched && onComplete) onComplete(completeCtx, fn, 0);
+                if (fn != 0xffffffffu && matched && onComplete) onComplete(completeCtx, fn, 0);
 
                 if ((e.flags & BufFlagLast) && drcPending) {
                     drcPending = false;
@@ -1706,6 +1878,7 @@ struct AvdIrisDec {
             const FrameJob &j = inQueue[inTail++ % 64u];
             IOFree(j.bytes, j.cap);
         }
+        if (avcIdrAnnexB) { IOFree(avcIdrAnnexB, avcIdrAnnexBLen); avcIdrAnnexB = nullptr; avcIdrAnnexBLen = 0; }
         if (sink.lock) { IOLockFree(sink.lock); sink.lock = nullptr; }
         outputStreaming = captureStreaming = drcPending = false;
         captureCount = 0;
@@ -3181,8 +3354,10 @@ IOReturn AppleAVDUserClient::handleSubmitDecode(const uint8_t *in, uint32_t inSz
                     p.cabac = (w44 >> 20) & 1u;
                     p.chromaQpOff = sextBits((w48 >> 5) & 0x1fu, 5u);
                     p.secondChromaQpOff = sextBits(w48 & 0x1fu, 5u);
+                    // On IDR (I-slice), AppleVideoDecoder populateSliceRegisters (0x204dc) writes
+                    // pps->weighted_pred_flag into slice+0x8c[7:6], NEVER weighted_bipred_idc!
                     p.weightedPred = (s8c >> 6) & 1u;
-                    p.weightedBipred = (s8c >> 6) & 3u;
+                    p.weightedBipred = 0u;
                     const int32_t sliceQpY = int32_t((s390 >> 10) & 0x7fu);
                     const uint32_t debIdc = ((s394 >> 17) & 1u) ? 0u : (((s394 >> 16) & 1u) ? 2u : 1u);
                     const int32_t alphaD2 = sextBits((s394 >> 8) & 0xfu, 4u);
@@ -3192,29 +3367,40 @@ IOReturn AppleAVDUserClient::handleSubmitDecode(const uint8_t *in, uint32_t inSz
                     p.l1DefaultM1 = (s04 >> 7) & 0xfu;
 
                     bool solved = false;
-                    if (foundVcl && firstVclType == 5u && haveSlice0Off && slice0DataOff > firstVclOff + 1u) {
-                        const uint32_t rawHdrBytes = slice0DataOff - (firstVclOff + 1u);
+                    const uint32_t relSlice0Off = (haveSlice0Off && slice0DataOff >= inOff) ? (slice0DataOff - inOff) : 0u;
+                    if (foundVcl && firstVclType == 5u && relSlice0Off > firstVclOff + 1u) {
+                        const uint32_t rawHdrBytes = relSlice0Off - (firstVclOff + 1u);
                         if (rawHdrBytes <= 64u && firstVclLen > 1u) {
                             uint8_t rbspHdr[64] = {};
                             uint32_t epbCnt = 0;
                             const uint32_t scanSpan = firstVclLen - 1u < 64u ? (firstVclLen - 1u) : 64u;
-                            uint32_t rbspHdrLen = stripEpb(rawIn + firstVclOff + 1u, scanSpan, rbspHdr, sizeof rbspHdr);
                             (void)stripEpb(rawIn + firstVclOff + 1u, rawHdrBytes, rbspHdr, sizeof rbspHdr, &epbCnt);
-                            rbspHdrLen = stripEpb(rawIn + firstVclOff + 1u, scanSpan, rbspHdr, sizeof rbspHdr);
+                            const uint32_t rbspHdrLen = stripEpb(rawIn + firstVclOff + 1u, scanSpan, rbspHdr, sizeof rbspHdr);
                             const uint32_t targetBits = (rawHdrBytes - epbCnt) * 8u + bitRem;
                             solved = solveAvcIdrHeader(rbspHdr, rbspHdrLen, targetBits,
-                                                       p.cabac != 0u, sliceQpY, debIdc, alphaD2, betaD2, p);
+                                                       p.cabac != 0u, sliceQpY, debIdc, alphaD2, betaD2, p,
+                                                       hw->avcCands, 16u, hw->avcCandCount);
                         }
                     }
                     p.valid = true;
+                    p.interVerified = false;
+                    if (annexB && annexLen > 0u && annexLen <= 512u * 1024u && hw->avcCandCount > 1u) {
+                        if (hw->avcIdrAnnexB) { IOFree(hw->avcIdrAnnexB, hw->avcIdrAnnexBLen); hw->avcIdrAnnexB = nullptr; hw->avcIdrAnnexBLen = 0; }
+                        hw->avcIdrAnnexB = static_cast<uint8_t *>(IOMalloc(annexLen));
+                        if (hw->avcIdrAnnexB) {
+                            memcpy(hw->avcIdrAnnexB, annexB, annexLen);
+                            hw->avcIdrAnnexBLen = annexLen;
+                        }
+                    }
                     const uint32_t psLen = packH264ParamSets(p, hwBuf, outCap);
                     if (psLen) {
                         hwLen += psLen;
                         hw->paramSetsSent = true;
                     }
-                    avdTrace("AVD H264 synth solved=%d %ux%u crop=%ux%u cabac=%u 8x8=%u fn=%u pocT=%u poc=%u deb=%u initQp=%d psLen=%u",
-                             solved ? 1 : 0, p.mbW * 16u, p.mbH * 16u, p.cropW, p.cropH, p.cabac, p.transform8x8,
-                             p.log2MaxFnM4, p.pocType, p.log2MaxPocM4, p.deblockCtrlPresent, p.picInitQpM26, psLen);
+                    avdTrace("AVD H264 synth sol=%d(n=%u) %ux%u crop=%ux%u cab=%u 8x8=%u fn=%u pocT=%u poc=%u bf=%u deb=%u wp=%u q=%d ps=%u",
+                             solved ? 1 : 0, hw->avcCandCount, p.mbW * 16u, p.mbH * 16u, p.cropW, p.cropH,
+                             p.cabac, p.transform8x8, p.log2MaxFnM4, p.pocType, p.log2MaxPocM4,
+                             p.bottomFieldPocPresent, p.deblockCtrlPresent, p.weightedPred, p.picInitQpM26, psLen);
                 } else {
                     HevcSynthParams &p = hw->hevcParams;
                     const uint32_t w34 = rdU32(db, 0x34u);
@@ -3341,35 +3527,157 @@ IOReturn AppleAVDUserClient::handleSubmitDecode(const uint8_t *in, uint32_t inSz
             if (db) IOFree(db, 0xe00u);
         }
 
-        // On H.264 first P/B inter-slice, check slice+0x8c bits [7:6] for weighted_pred_flag (P) / weighted_bipred_idc (B)
-        // (IDR I-slices leave slice+0x8c zero, whereas P-slices carry PPS.weighted_pred_flag and B-slices carry PPS.weighted_bipred_idc!)
+        // On H.264 non-IDR slices, verify synthesized SPS/PPS against exact slice0DataOff (first inter-slice)
+        // and dynamically refine PPS fields that AppleVideoDecoder omits on IDR (weighted_bipred_idc on B-slices,
+        // and num_ref_idx_l0/l1_default_active_minus1 whenever num_ref_idx_active_override_flag == 0).
         if (!hasInbandSps && hw->paramSetsSent && codec == 1u && foundVcl && firstVclType == 1u && firstVclLen > 1u &&
             decBufVA > 0x10000ULL && decBufSz >= 0xe00u) {
-            uint32_t s8c = 0;
-            if (copyFromTask(owner, decBufVA + 0x8b0u + 0x8cu, &s8c, 4u)) {
+            uint32_t s04 = 0, s8c = 0, s39x[4] = {};
+            if (copyFromTask(owner, decBufVA + 0x8b0u + 0x04u, &s04, 4u) &&
+                copyFromTask(owner, decBufVA + 0x8b0u + 0x8cu, &s8c, 4u) &&
+                copyFromTask(owner, decBufVA + 0x8b0u + 0x390u, s39x, sizeof s39x)) {
+                AvcSynthParams &p = hw->avcParams;
+                const uint32_t nalRefIdc = (rawIn[firstVclOff] >> 5) & 3u;
+                const uint32_t wantL0 = (s04 >> 11) & 0xfu;
+                const uint32_t wantL1 = (s04 >> 7) & 0xfu;
+                const uint32_t wantCi = (s04 >> 5) & 3u;
                 const uint32_t wpBits = (s8c >> 6) & 3u;
-                if (wpBits) {
-                    uint8_t rbspHdr[16] = {};
-                    const uint32_t scanSpan = firstVclLen - 1u < 16u ? (firstVclLen - 1u) : 16u;
-                    const uint32_t rbspLen = stripEpb(rawIn + firstVclOff + 1u, scanSpan, rbspHdr, sizeof rbspHdr);
-                    BitReader br = {rbspHdr, rbspLen * 8u, 0, false};
-                    (void)br.getUE(); // first_mb_in_slice
-                    const uint32_t st = br.getUE();
-                    bool changed = false;
-                    if (!br.err && (st == 0u || st == 5u) && hw->avcParams.weightedPred != (wpBits & 1u)) {
-                        hw->avcParams.weightedPred = wpBits & 1u;
-                        changed = true;
-                    } else if (!br.err && (st == 1u || st == 6u) && hw->avcParams.weightedBipred != wpBits) {
-                        hw->avcParams.weightedBipred = wpBits;
-                        changed = true;
+                const int32_t sliceQpY = int32_t((s39x[0] >> 10) & 0x7fu);
+                const uint32_t debIdc = ((s39x[1] >> 17) & 1u) ? 0u : (((s39x[1] >> 16) & 1u) ? 2u : 1u);
+                const int32_t alphaD2 = sextBits((s39x[1] >> 8) & 0xfu, 4u);
+                const int32_t betaD2 = sextBits((s39x[1] >> 12) & 0xfu, 4u);
+                const uint32_t bitRem = (s39x[3] >> 15) & 7u;
+
+                uint8_t rbspHdr[64] = {};
+                const uint32_t scanSpan = firstVclLen - 1u < 64u ? (firstVclLen - 1u) : 64u;
+                const uint32_t rbspLen = stripEpb(rawIn + firstVclOff + 1u, scanSpan, rbspHdr, sizeof rbspHdr);
+
+                BitReader brSt = {rbspHdr, rbspLen * 8u, 0, false};
+                (void)brSt.getUE(); // first_mb_in_slice
+                const uint32_t st = brSt.getUE();
+                const uint32_t stMod = st % 5u;
+                bool spsDirty = false;
+                bool ppsDirty = false;
+
+                if (!brSt.err && st <= 9u) {
+                    if (stMod == 0u && p.weightedPred != (wpBits & 1u)) {
+                        p.weightedPred = wpBits & 1u;
+                        ppsDirty = true;
+                    } else if (stMod == 1u && p.weightedBipred != wpBits) {
+                        p.weightedBipred = wpBits;
+                        ppsDirty = true;
                     }
-                    if (changed) {
-                        const uint32_t psLen = packH264ParamSets(hw->avcParams, hwBuf, outCap);
-                        if (psLen) {
-                            hwLen += psLen;
-                            avdTrace("AVD H264 re-emit PPS wp=%u wbp=%u psLen=%u",
-                                     hw->avcParams.weightedPred, hw->avcParams.weightedBipred, psLen);
+
+                    // 1. Verify IDR-solved candidate against first inter-slice exact slice0DataOff
+                    const uint32_t relSlice0Off = (haveSlice0Off && slice0DataOff >= inOff) ? (slice0DataOff - inOff) : 0u;
+                    if (!p.interVerified && relSlice0Off > firstVclOff + 1u) {
+                        const uint32_t rawHdrBytes = relSlice0Off - (firstVclOff + 1u);
+                        if (rawHdrBytes <= 64u) {
+                            uint8_t tmpBuf[64] = {};
+                            uint32_t epbCnt = 0;
+                            (void)stripEpb(rawIn + firstVclOff + 1u, rawHdrBytes, tmpBuf, sizeof tmpBuf, &epbCnt);
+                            const uint32_t targetBits = (rawHdrBytes - epbCnt) * 8u + bitRem;
+                            bool ovFlag = true;
+                            bool curOk = matchAvcInterHeader(rbspHdr, rbspLen, targetBits, nalRefIdc,
+                                                             p.cabac != 0u, p.chromaFmt,
+                                                             p.log2MaxFnM4, p.pocType, p.log2MaxPocM4,
+                                                             p.bottomFieldPocPresent, p.deblockCtrlPresent,
+                                                             p.picInitQpM26, p.weightedPred, p.weightedBipred,
+                                                             sliceQpY, wantL0, wantL1, wantCi, debIdc, alphaD2, betaD2,
+                                                             ovFlag);
+                            if (!curOk && hw->avcCandCount > 1u) {
+                                for (unsigned ci = 1u; ci < hw->avcCandCount; ++ci) {
+                                    const AvcIdrCand &c = hw->avcCands[ci];
+                                    if (matchAvcInterHeader(rbspHdr, rbspLen, targetBits, nalRefIdc,
+                                                            p.cabac != 0u, p.chromaFmt,
+                                                            c.log2MaxFnM4, c.pocType, c.log2MaxPocM4,
+                                                            c.bottomFieldPocPresent, c.deblockCtrlPresent,
+                                                            c.picInitQpM26, p.weightedPred, p.weightedBipred,
+                                                            sliceQpY, wantL0, wantL1, wantCi, debIdc, alphaD2, betaD2,
+                                                            ovFlag)) {
+                                        if (p.log2MaxFnM4 != c.log2MaxFnM4 || p.pocType != c.pocType ||
+                                            p.log2MaxPocM4 != c.log2MaxPocM4) {
+                                            spsDirty = true;
+                                        } else {
+                                            ppsDirty = true;
+                                        }
+                                        p.log2MaxFnM4 = c.log2MaxFnM4;
+                                        p.pocType = c.pocType;
+                                        p.log2MaxPocM4 = c.log2MaxPocM4;
+                                        p.bottomFieldPocPresent = c.bottomFieldPocPresent;
+                                        p.deblockCtrlPresent = c.deblockCtrlPresent;
+                                        p.picInitQpM26 = c.picInitQpM26;
+                                        avdTrace("AVD H264 inter-fix idx=%u fn=%u pocT=%u poc=%u bf=%u deb=%u q=%d sps=%d",
+                                                 ci, p.log2MaxFnM4, p.pocType, p.log2MaxPocM4,
+                                                 p.bottomFieldPocPresent, p.deblockCtrlPresent, p.picInitQpM26,
+                                                 spsDirty ? 1 : 0);
+                                        break;
+                                    }
+                                }
+                            }
                         }
+                        p.interVerified = true;
+                        if (spsDirty && hw->avcIdrAnnexB && hw->avcIdrAnnexBLen > 0u) {
+                            // Re-seed Iris DPB with corrected SPS+PPS+cached IDR silently before this inter-slice.
+                            const uint32_t seedCap = hw->avcIdrAnnexBLen + 256u;
+                            uint8_t *seedBuf = static_cast<uint8_t *>(IOMalloc(seedCap));
+                            if (seedBuf) {
+                                const uint32_t psN = packH264ParamSets(p, seedBuf, seedCap);
+                                if (psN && psN + hw->avcIdrAnnexBLen <= seedCap) {
+                                    memcpy(seedBuf + psN, hw->avcIdrAnnexB, hw->avcIdrAnnexBLen);
+                                    (void)hw->enqueueFrame(0xffffffffu, 0u, seedBuf, psN + hw->avcIdrAnnexBLen, seedCap);
+                                    spsDirty = false;
+                                    ppsDirty = false;
+                                } else {
+                                    IOFree(seedBuf, seedCap);
+                                }
+                            }
+                        }
+                        if (hw->avcIdrAnnexB) {
+                            IOFree(hw->avcIdrAnnexB, hw->avcIdrAnnexBLen);
+                            hw->avcIdrAnnexB = nullptr;
+                            hw->avcIdrAnnexBLen = 0;
+                        }
+                    }
+
+                    // 2. Check num_ref_idx_active_override_flag == 0 on P/B slices to learn exact PPS default ref counts
+                    if (stMod == 0u || stMod == 1u) {
+                        BitReader brOv = {rbspHdr, rbspLen * 8u, brSt.pos, false};
+                        (void)brOv.getUE(); // pps_id
+                        (void)brOv.getBits(p.log2MaxFnM4 + 4u); // frame_num
+                        if (p.pocType == 0u) {
+                            (void)brOv.getBits(p.log2MaxPocM4 + 4u); // pic_order_cnt_lsb
+                            if (p.bottomFieldPocPresent) (void)brOv.getSE(); // delta_pic_order_cnt_bottom
+                        }
+                        if (stMod == 1u) (void)brOv.getBits(1u); // direct_spatial_mv_pred_flag
+                        const uint32_t ov = brOv.getBits(1u);
+                        if (!brOv.err && ov == 0u) {
+                            if (p.l0DefaultM1 != wantL0) {
+                                p.l0DefaultM1 = wantL0;
+                                ppsDirty = true;
+                            }
+                            if (stMod == 1u && p.l1DefaultM1 != wantL1) {
+                                p.l1DefaultM1 = wantL1;
+                                ppsDirty = true;
+                            }
+                        }
+                    }
+                }
+
+                if (spsDirty) {
+                    const uint32_t psLen = packH264ParamSets(p, hwBuf, outCap);
+                    if (psLen) {
+                        hwLen += psLen;
+                        avdTrace("AVD H264 re-emit SPS+PPS fn=%u poc=%u bf=%u wp=%u wbp=%u l0=%u l1=%u ps=%u",
+                                 p.log2MaxFnM4, p.log2MaxPocM4, p.bottomFieldPocPresent,
+                                 p.weightedPred, p.weightedBipred, p.l0DefaultM1, p.l1DefaultM1, psLen);
+                    }
+                } else if (ppsDirty) {
+                    const uint32_t psLen = packH264PpsOnly(p, hwBuf, outCap);
+                    if (psLen) {
+                        hwLen += psLen;
+                        avdTrace("AVD H264 re-emit PPS wp=%u wbp=%u l0=%u l1=%u ps=%u",
+                                 p.weightedPred, p.weightedBipred, p.l0DefaultM1, p.l1DefaultM1, psLen);
                     }
                 }
             }
