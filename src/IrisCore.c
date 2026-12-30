@@ -101,11 +101,19 @@ int qcom_iris_core_init(struct qcom_iris_core *c)
     c->last_busy_ms = c->ops->now_ms(c->ops->context);
     /* iris_wait_for_system_response, the lock dropped */
     if (!c->ops->wait_init(c->ops->context, QCOM_IRIS_RESPONSE_TIMEOUT_MS)) {
-        c->state = QcomIrisCoreError;
         note(c, "iris: no answer to the system init");
-        return -ETIMEDOUT;
+        ret = -ETIMEDOUT;
+        /* If a system_error already arrived and scheduled recovery, let it own cleanup;
+         * otherwise unload firmware and power off now so the core is not wedged in Error. */
+        if (c->state == QcomIrisCoreError) return ret;
+        goto firmware;
     }
-    return c->state == QcomIrisCoreInit ? 0 : -EIO;
+    if (c->state != QcomIrisCoreInit) {
+        ret = -EIO;
+        if (c->state == QcomIrisCoreError) return ret;
+        goto firmware;
+    }
+    return 0;
 firmware:
     c->ops->unload_firmware(c->ops->context);
 power:
@@ -239,9 +247,11 @@ void qcom_iris_core_remove_session(struct qcom_iris_core *c, struct qcom_iris_se
 /* iris_hfi_gen2_handle_system_error: every session fails, recovery runs after the handler's delay */
 static void system_error(struct qcom_iris_core *c, uint32_t type)
 {
+    if (c->state == QcomIrisCoreError) return;
     c->last_error = type;
     c->state = QcomIrisCoreError;
     note(c, "iris: system error");
+    c->ops->signal_init(c->ops->context);
     for (unsigned i = 0; i < QcomIrisMaxSessions; ++i)
         if (c->sessions[i]) qcom_iris_session_fail(c->sessions[i], type);
     c->ops->schedule_recovery(c->ops->context, QCOM_IRIS_RECOVERY_MS);
@@ -260,8 +270,8 @@ static void handle(struct qcom_iris_core *c, uint32_t size)
     qcom_iris_system_handle(c->message, &e);
     if (e.version[0]) {memcpy(c->version, e.version, sizeof c->version); note(c, c->version);}
     if (e.error) {system_error(c, e.error_type); return;}
-    /* iris_hfi_gen2_handle_system_init: a failed init leaves the core in error, the waiter is woken either way */
-    if (e.init_failed) {c->state = QcomIrisCoreError; c->ops->signal_init(c->ops->context);}
+    /* iris_hfi_gen2_handle_system_init: a failed init rolls back cleanly via qcom_iris_core_init */
+    if (e.init_failed) {c->state = QcomIrisCoreDeinit; c->ops->signal_init(c->ops->context);}
     else if (e.init_done) c->ops->signal_init(c->ops->context);
 }
 
@@ -296,6 +306,7 @@ bool qcom_iris_core_thread(struct qcom_iris_core *c)
 
 void qcom_iris_core_recover(struct qcom_iris_core *c)
 {
+    if (c->state != QcomIrisCoreError) return;
     c->recoveries++;
     qcom_iris_core_deinit(c);
     qcom_iris_core_init(c);

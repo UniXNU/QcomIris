@@ -57,7 +57,7 @@ static void fw_write(unsigned q, const uint8_t *message, uint32_t size)
 }
 
 /* ---- the firmware ---- */
-static enum {Answer, Refuse, Silent} mode;
+static enum {Answer, Refuse, Silent, WatchdogDuringInit} mode;
 static unsigned commands, inits, versions, ifpcs, pc_preps;
 static struct qcom_iris_core core;
 static void fw_run(void)
@@ -69,7 +69,7 @@ static void fw_run(void)
             struct qcom_iris_hfi_writer w;
             if (p->type == HFI_CMD_INIT) {
                 ++inits;
-                if (mode == Silent) continue;
+                if (mode == Silent || mode == WatchdogDuringInit) continue;
                 qcom_iris_hfi_begin(&w, out, sizeof out, 0, 0);
                 qcom_iris_hfi_add(&w, HFI_CMD_INIT, mode == Answer ? HFI_FW_FLAGS_SUCCESS : 0, HFI_PAYLOAD_NONE, HFI_PORT_NONE, 0, NULL, 0);
                 fw_write(QcomIrisMsgQ, out, qcom_iris_hfi_size(&w));
@@ -105,6 +105,7 @@ static char trace[512];
 static void step(const char *s) {strcat(trace, s); strcat(trace, " ");}
 static bool signalled, irq_enabled;
 static int scheduled_suspend = -1, scheduled_recovery = -1;
+static unsigned recovery_requests;
 static uint64_t now;
 static char last_log[160];
 static int ctrl_on(void *c) {(void)c; step("ctrl-on"); return 0;}
@@ -122,11 +123,16 @@ static bool wait_init(void *c, unsigned ms)
     (void)c;
     assert(ms == 1000);
     signalled = false;
-    interrupt(1u << 2);
+    if (mode == WatchdogDuringInit) {
+        irq_enabled = false; /* primary watchdog handler disables the line */
+        interrupt(1u << 3);
+    } else {
+        interrupt(1u << 2);
+    }
     return signalled;
 }
 static void signal_init(void *c) {(void)c; signalled = true;}
-static void recovery(void *c, unsigned ms) {(void)c; scheduled_recovery = (int)ms;}
+static void recovery(void *c, unsigned ms) {(void)c; ++recovery_requests; scheduled_recovery = (int)ms;}
 static void suspend_later(void *c, unsigned ms) {(void)c; scheduled_suspend = (int)ms;}
 static uint64_t now_ms(void *c) {(void)c; return now;}
 static void log_text(void *c, const char *t) {(void)c; snprintf(last_log, sizeof last_log, "%s", t);}
@@ -199,11 +205,28 @@ int main(void)
     qcom_iris_core_deinit(&core);
     assert(core.state == QcomIrisCoreDeinit && !core.powered);
     mode = Refuse;
-    assert(qcom_iris_core_init(&core) == -EIO && core.state == QcomIrisCoreError);
-    assert(qcom_iris_core_init(&core) == -EINVAL);
+    assert(qcom_iris_core_init(&core) == -EIO);
+    assert(core.state == QcomIrisCoreDeinit && !core.powered && !irq_enabled);
+    mode = Answer;
+    assert(!qcom_iris_core_init(&core) && core.powered && irq_enabled);
     qcom_iris_core_deinit(&core);
     mode = Silent;
-    assert(qcom_iris_core_init(&core) == -ETIMEDOUT && core.state == QcomIrisCoreError);
+    assert(qcom_iris_core_init(&core) == -ETIMEDOUT);
+    assert(core.state == QcomIrisCoreDeinit && !core.powered && !irq_enabled);
+    mode = Answer;
+    assert(!qcom_iris_core_init(&core) && core.powered && irq_enabled);
+    const unsigned recovered = core.recoveries;
+    qcom_iris_core_recover(&core); /* stale scheduled recovery must not reset a healthy core */
+    assert(core.recoveries == recovered && core.state == QcomIrisCoreInit);
+    qcom_iris_core_deinit(&core);
+    mode = WatchdogDuringInit;
+    const unsigned recovery_before = recovery_requests;
+    assert(qcom_iris_core_init(&core) == -EIO && core.state == QcomIrisCoreError);
+    assert(core.powered && !irq_enabled && recovery_requests == recovery_before + 1);
+    assert(!interrupt(1u << 3) && recovery_requests == recovery_before + 1);
+    mode = Answer;
+    qcom_iris_core_recover(&core);
+    assert(core.state == QcomIrisCoreInit && core.powered && irq_enabled);
     qcom_iris_core_deinit(&core);
     printf("core: init, runtime suspend and resume, dispatch, watchdog recovery, refused and silent init: ok\n");
     return 0;
