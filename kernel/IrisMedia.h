@@ -18,6 +18,9 @@ enum : uint32_t {
     IrisCidSpeedOverQuality = 0x08000001,   /* the power save quality mode at any size */
     IrisCidColorDescription = 0x08000002,   /* H.273 codes, primaries << 16 | transfer << 8 | matrix, before the input streams */
     IrisCidTimeDeltaRateControl = 0x08000003,   /* the bits a frame gets by the buffers' time stamps, in nanoseconds */
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    IrisCidUniformFrameQp = 0x08000004,     /* uniform I/P/B QP [1..51] emitted as a single HFI_PROP_QP_PACKED packet */
+#endif
 };
 /* An event beside V4L2's (V4L2_EVENT_PRIVATE_START): the decoder's CAPTURE queue is off, its last buffer event before this one. */
 enum : uint32_t { IrisEventCaptureOff = 0x08000000 };
