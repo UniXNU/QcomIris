@@ -225,6 +225,13 @@ int main(void)
     regs[0xb0088 / 4] = 5;
     qcom_iris_core_deinit(&core);
     assert(core.state == QcomIrisCoreDeinit && !core.powered && regs[0xb0088 / 4] == 5);
+
+    /* A session previously marked VPU2 also inherits VPU3 when registered with a default core. */
+    qcom_iris_core_setup(&core, &ops, &vpu, &queues, sfr, 0x26400000, 4);
+    qcom_iris_session_init(&session, &session_ops, &core.header_id, &core.packet_id, 2, false, QcomIrisCodecHevc, 4);
+    qcom_iris_session_set_vpu_gen(&session, 2);
+    assert(session.vpu_gen == 2 && !qcom_iris_core_add_session(&core, &session) && session.vpu_gen == 3);
+    qcom_iris_core_remove_session(&core, &session);
     printf("core: init, runtime suspend and resume, dispatch, watchdog recovery, refused and silent init, vpu2: ok\n");
     return 0;
 }

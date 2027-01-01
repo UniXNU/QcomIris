@@ -234,7 +234,7 @@ int qcom_iris_core_add_session(struct qcom_iris_core *c, struct qcom_iris_sessio
 {
     for (unsigned i = 0; i < QcomIrisMaxSessions; ++i)
         if (!c->sessions[i]) {
-            if (c->vpu_gen == 2) qcom_iris_session_set_vpu_gen(s, 2);
+            qcom_iris_session_set_vpu_gen(s, c->vpu_gen);
             c->sessions[i] = s;
             return 0;
         }
