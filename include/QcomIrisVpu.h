@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* The iris VPU 3 wrapper registers (iris_vpu_common.c, iris_vpu3x.c, iris_vpu_register_defines.h): preset and interrupt mask at
+/* The Iris VPU2 and VPU3 wrapper registers (iris_vpu_common.c, iris_vpu3x.c, iris_vpu_register_defines.h): preset and interrupt mask at
  * power-on, the UC region and firmware boot, the host-to-firmware doorbell, interrupt clear and watchdog, and the register halves of
  * the hardware and controller power-off. Clocks and power domains are the caller's (Sm8550VideoCc). Register access through
  * callbacks, so the host tests run the sequences against a model. */
@@ -22,6 +22,8 @@ struct qcom_iris_vpu_io {
     void (*delay_us)(void *context, unsigned us);
 };
 
+/* Clear VPU2 controller clock halt bits before the common preset. */
+void qcom_iris_vpu2_unhalt(const struct qcom_iris_vpu_io *);
 /* iris_vpu_set_preset_registers and iris_vpu_interrupt_init */
 void qcom_iris_vpu_preset(const struct qcom_iris_vpu_io *);
 /* iris_vpu_boot_firmware with iris_vpu_setup_ucregion_memory_map: 0, -1 for an invalid UC region (CTRL_STATUS error 4), -2 when the

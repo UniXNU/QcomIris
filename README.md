@@ -1,12 +1,12 @@
 # QcomIris
 
-Qualcomm SM8550 Iris VPU (VPU3) hardware video decoder driver and Apple VideoToolbox paravirtual host for UniXNU.
+Qualcomm Iris VPU2 and VPU3 hardware video codec driver and Apple VideoToolbox paravirtual host for UniXNU.
 
 Extracted from `UniXNU-sheng/drivers/QcomIris` and merged with the `zus` AirPlay multi-tile session budget and `SurfaceRelease` leak fixes in `kernel/VtHost.cpp`.
 
 ## Scope
 
-- **Hardware VPU & HFI Gen2 (`src/`, `include/`)**: Iris VPU3 power/reset sequencing (`IrisVpu.c`), HFI Gen2 packet framing (`IrisHfi.c`), system and session state machines (`IrisSystem.c`, `IrisSession.c`), buffer size calculation (`IrisBuffers.c`), IOVA allocator (`IrisIova.c`), and 4KB-granule SMMU page-table management (`IrisMmu.c`, backed by `ArmSmmu4K`).
+- **Hardware VPU & HFI Gen2 (`src/`, `include/`)**: Iris VPU2/VPU3 power/reset sequencing (`IrisVpu.c`), HFI Gen2 packet framing (`IrisHfi.c`), system and session state machines (`IrisSystem.c`, `IrisSession.c`), buffer size calculation (`IrisBuffers.c`), IOVA allocator (`IrisIova.c`), and 4KB-granule SMMU page-table management (`IrisMmu.c`, backed by `ArmSmmu4K` with optional `qcom_iris_mmu_configure()` attribute overrides).
 - **Kernel Media & VideoToolbox Host (`kernel/`)**: `IrisMedia.cpp` exposes the V4L2-shaped device interface to `VtHost.cpp` and `VtParavirt.cpp`, supporting direct IOSurface NV12 (`420v`) and 10-bit P010 (`x420`) decoding, multi-session memory budgeting (up to 5/6 light 8-bit slots under a 12 Mpx budget for 4-tile AirPlay playback), and LRU known-surface tracking with safe `SurfaceRelease` reclamation.
 - **16K CPU Page Compatibility**: `IOBufferMemoryDescriptor` allocations use 16,384-byte alignment; `IOMemoryDescriptor::withAddressRange` handles 4KB-aligned direct IOSurface planes cleanly across 16KB host pages while `IrisMmu.c` maps 4KB SMMU granules required by the Iris VPU hardware.
 
@@ -15,15 +15,21 @@ Extracted from `UniXNU-sheng/drivers/QcomIris` and merged with the `zus` AirPlay
 | Directory | Contents |
 | --- | --- |
 | `include/` | Core C headers (`QcomIrisCore.h`, `QcomIrisVpu.h`, `QcomIrisHfi.h`, `QcomIrisSession.h`, `QcomIrisBuffers.h`, `QcomIrisIova.h`, `QcomIrisMmu.h`, `QcomIrisDevice.h`). |
-| `src/` | Platform-independent C implementation of the Iris VPU3, HFI Gen2, SMMU, IOVA, and buffer engines. |
+| `src/` | Platform-independent C implementation of the Iris VPU2 and VPU3, HFI Gen2, SMMU, IOVA, and buffer engines. |
 | `kernel/` | XNU/IOKit integration (`IrisMedia.cpp`, `VtHost.cpp`, `VtParavirt.cpp`, `VtWire.h`). |
 | `shim/` | Minimal Linux compatibility definitions for pinned upstream `iris_vpu_buffer` and HFI Gen2 header files. |
 | `tests/` | Host unit tests (`buffers_host`, `core_host`, `hfi_host`, `iova_host`, `mmu_host`, `session_host`, `system_host`, `vpu_host`, `media_host`). |
 | `tools/` | Upstream Linux file fetcher (`fetch-sources.py`, `source-lock.json`) and host test runner (`check.sh`). |
 
+## Platform configuration
+
+The core defaults to VPU3 (SM8550). For Iris 2 (SM8475), call `qcom_iris_core_set_vpu_gen(core, 2)` after `qcom_iris_core_setup()` and before `qcom_iris_core_init()`. Sessions inherit the generation when registered with the core. Standalone sessions can call `qcom_iris_session_set_vpu_gen(session, 2)` between initialization and open.
+
+The SMMU defaults to non-coherent table walks and write-back, inner-shareable mappings. If the platform needs different attributes, pass `struct qcom_iris_mmu_options` to `qcom_iris_mmu_configure()` after `qcom_iris_mmu_prepare()` and before `qcom_iris_mmu_program()`. All mappings in the domain use the same attributes.
+
 ## Firmware Prerequisites
 
-SM8550 Iris requires the vendor Venus/VPU3 PAS firmware (`vpu30_4v.mbn` or `vpu30_4v.mdt` + split segments) signed for the target device. Firmware binaries are not stored in this repository; record their source and installation path in the device repository's `proprietary-files.txt`.
+SM8550 Iris requires the vendor Venus/VPU3 PAS firmware (`vpu30_4v.mbn` or `vpu30_4v.mdt` + split segments) signed for the target device. SM8475 Iris 2 uses the device-signed `vpu20_4v.mbn`. Firmware binaries are not stored in this repository; record their source and installation path in the device repository's `proprietary-files.txt`.
 
 ## Host Tests
 

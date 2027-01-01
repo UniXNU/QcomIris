@@ -7,8 +7,6 @@
 #include <errno.h>
 #endif
 
-static const ArmSmmu4KRange attributes = {0, 0, 0, ArmSmmu4KRead | ArmSmmu4KWrite, 1, 3};
-
 static int status_errno(ArmSmmu4KStatus s)
 {
     switch (s) {
@@ -53,11 +51,21 @@ int qcom_iris_mmu_prepare(struct qcom_iris_mmu *m, const struct qcom_iris_mmu_me
     if (s == ArmSmmu4KSuccess && visibility->publish_table_page(visibility->cookie, mapping, 4096)) s = ArmSmmu4KIoError;
     m->last_status = s;
     if (s != ArmSmmu4KSuccess) {m->poisoned = true; return status_errno(s);}
-    /* Table walks are not cache coherent on this SMMU (the board's other apps SMMU domains walk outer non-cacheable). */
+    /* Table walks default to outer non-cacheable (SM8550); dma-coherent platforms can override via qcom_iris_mmu_configure. */
+    m->writeback = 1;
+    m->shareability = 3;
     m->context = (ArmSmmu4KContextConfig){.lower = &m->arena.config, .lower_tables = &m->state.tables, .asid = 0,
                                           .coherent_walk = 0, .stall_on_fault = 0, .continue_after_fault = 1};
     qcom_iris_iova_init(&m->iova, QCOM_IRIS_IOVA_BASE, QCOM_IRIS_IOVA_END);
     return 0;
+}
+
+void qcom_iris_mmu_configure(struct qcom_iris_mmu *m, const struct qcom_iris_mmu_options *opts)
+{
+    if (!m || !opts || !m->state.prepared || m->poisoned || m->programmed || m->count) return;
+    m->context.coherent_walk = opts->coherent_walk ? 1u : 0u;
+    m->writeback = opts->writeback ? 1u : 0u;
+    m->shareability = opts->shareability == 2u ? 2u : 3u;
 }
 
 int qcom_iris_mmu_program(struct qcom_iris_mmu *m, const ArmSmmu4KIo *io, unsigned bank, unsigned asid, unsigned poll_budget)
@@ -119,7 +127,7 @@ int qcom_iris_mmu_map(struct qcom_iris_mmu *m, const struct qcom_iris_segment *s
         if (n && m->changes[n - 1].physical + m->changes[n - 1].bytes == segments[i].physical) {
             m->changes[n - 1].bytes += segments[i].bytes;
         } else {
-            m->changes[n] = attributes;
+            m->changes[n] = (ArmSmmu4KRange){0, 0, 0, ArmSmmu4KRead | ArmSmmu4KWrite, m->writeback, m->shareability};
             m->changes[n].iova = at;
             m->changes[n].physical = segments[i].physical;
             m->changes[n].bytes = segments[i].bytes;

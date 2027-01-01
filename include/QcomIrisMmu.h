@@ -2,7 +2,7 @@
 /* The VPU's translating domain on the apps SMMU: one live ArmSmmu4K table (TTBR0, 32-bit input) whose device addresses come from
  * QcomIrisIova, and the sorted list of every mapped range that each live update is given. As the iris driver's dma_map and
  * dma_alloc do through the IOMMU DMA layer, a buffer of scattered pages becomes one contiguous device range, mapped and unmapped in
- * one table transaction. Every range has the same attributes (read and write, normal write-back, inner shareable, unprivileged), so
+ * one table transaction. All ranges in a domain share the same access, cache and shareability attributes, so
  * two mappings of one page never conflict; the map takes the kit's exclusive variant on that ground. Serialized by the caller. */
 #ifndef QCOM_IRIS_MMU_H
 #define QCOM_IRIS_MMU_H
@@ -29,6 +29,7 @@ struct qcom_iris_mmu {
     ArmSmmu4KIo io;
     unsigned bank, poll_budget;
     bool programmed, poisoned;
+    uint8_t writeback, shareability;
     ArmSmmu4KRange *ranges;                                      /* every mapped range, sorted by IOVA */
     size_t count, capacity;
     ArmSmmu4KRange *changes;                                     /* one transaction's ranges */
@@ -40,6 +41,13 @@ struct qcom_iris_mmu {
  * output_bits: the SMMU's output address size (ID2.OAS). Errno-style results. */
 int qcom_iris_mmu_prepare(struct qcom_iris_mmu *, const struct qcom_iris_mmu_memory *, const ArmSmmu4KTablePages *,
                           const ArmSmmu4KLiveVisibility *, unsigned output_bits);
+struct qcom_iris_mmu_options {
+    unsigned coherent_walk;    /* 1=inner WBWA table walk, 0=outer NC */
+    unsigned writeback;        /* 1=normal WB/WA leaf, 0=normal NC leaf */
+    unsigned shareability;     /* 3=inner-shareable, 2=outer-shareable */
+};
+/* Overrides default table-walk and leaf attributes between prepare and program (e.g. dma-coherent platforms). */
+void qcom_iris_mmu_configure(struct qcom_iris_mmu *, const struct qcom_iris_mmu_options *);
 /* Programs and enables the disabled context bank (the caller picked it with its ASID and routes the streams afterwards). */
 int qcom_iris_mmu_program(struct qcom_iris_mmu *, const ArmSmmu4KIo *, unsigned bank, unsigned asid, unsigned poll_budget);
 /* Maps the segments, in order, at one fresh device range aligned to align (a power of two, at least 4 KiB). */

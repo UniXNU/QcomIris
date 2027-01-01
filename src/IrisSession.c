@@ -367,6 +367,7 @@ void qcom_iris_session_init(struct qcom_iris_session *s, const struct qcom_iris_
     s->encoder = encoder;
     s->codec = codec;
     s->num_vpp_pipe = num_vpp_pipe;
+    s->vpu_gen = 3;
     s->state = QcomIrisDeinit;
     s->frame_rate = 30;
     s->operating_rate = 30;
@@ -382,6 +383,11 @@ void qcom_iris_session_init(struct qcom_iris_session *s, const struct qcom_iris_
     s->src_width = s->dst_width = 1280;
     s->src_height = s->dst_height = 720;
     s->output_min_count = 4;
+}
+
+void qcom_iris_session_set_vpu_gen(struct qcom_iris_session *s, uint32_t vpu_gen)
+{
+    if (s->state == QcomIrisDeinit && (vpu_gen == 2 || vpu_gen == 3)) s->vpu_gen = vpu_gen;
 }
 
 /* ---- internal buffers (iris_buffer.c) ---- */
@@ -478,8 +484,8 @@ static int queue_buffer(struct qcom_iris_session *s, uint32_t type, uint32_t ind
     b.data_size = data_size;
     b.flags = flags | HFI_BUF_HOST_FLAGS_CB_NON_SECURE | (release ? HFI_BUF_HOST_FLAG_RELEASE : 0);
     b.timestamp = timestamp;
-    if (type == QcomIrisBufComv && !release) {
-        /* iris_hfi_gen2_set_num_comv */
+    if (type == QcomIrisBufComv && !release && s->vpu_gen != 2) {
+        /* iris_hfi_gen2_set_num_comv (VPU3+ property; VPU2 rejects 0x03000193) */
         const uint32_t comv = s->fw_min_count ? s->fw_min_count : s->output_min_count;
         const int r = property_u32(s, HFI_PROP_COMV_BUFFER_COUNT, HFI_PORT_BITSTREAM, HFI_PAYLOAD_U32, comv);
         if (r) return r;
@@ -658,7 +664,10 @@ static int config_param(struct qcom_iris_session *s, uint32_t type, bool input)
     case HFI_PROP_AV1_SUPER_BLOCK_ENABLED:
         s->src_subcr.super_block = cap_value(s, QcomIrisCapSuperBlock);
         return property_u32(s, type, port_of(s, true), HFI_PAYLOAD_U32_ENUM, s->src_subcr.super_block);
-    case HFI_PROP_OPB_ENABLE: return property_u32(s, type, port, HFI_PAYLOAD_U32, 1);   /* NV12 output: split mode */
+    case HFI_PROP_OPB_ENABLE:
+        /* VPU2 selects linear output through HFI_PROP_COLOR_FORMAT and rejects OPB_ENABLE. */
+        if (s->vpu_gen == 2) return 0;
+        return property_u32(s, type, port, HFI_PAYLOAD_U32, 1);   /* NV12 output: split mode */
     case HFI_PROP_COLOR_FORMAT:   /* iris_hfi_gen2_set_colorformat: NV12, or P010 for a 10-bit stream (linear, as NV12) */
         return property_u32(s, type, port, HFI_PAYLOAD_U32_ENUM,
                             !s->encoder && s->caps[QcomIrisCapBitDepth].value == BIT_DEPTH_10 ? HFI_COLOR_FMT_P010 : HFI_COLOR_FMT_NV12);
@@ -792,6 +801,11 @@ static int session_start(struct qcom_iris_session *s, bool input)
 }
 static int resume(struct qcom_iris_session *s, bool input, uint32_t what)
 {
+    /* vpu20_4v expects an empty RESUME. VPU3 takes the settings change or drain command ID. */
+    if (s->vpu_gen == 2) {
+        return command(s, HFI_CMD_RESUME, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED,
+                       port_of(s, input), HFI_PAYLOAD_NONE, NULL, 0);
+    }
     return command(s, HFI_CMD_RESUME, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED, port_of(s, input), HFI_PAYLOAD_U32, &what, 4);
 }
 static bool change_sub_state(struct qcom_iris_session *s, uint32_t clear, uint32_t set)

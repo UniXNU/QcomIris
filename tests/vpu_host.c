@@ -29,6 +29,14 @@ int main(void)
     regs[0xb0010 / 4] = 0xff;
     qcom_iris_vpu_preset(&io);
     assert(regs[0xb0010 / 4] == (0xffu & ~0xcu) && regs[0xb0088 / 4] == 0);
+    /* Iris 2 reset may leave CTL AXI/CTL clocks halted; preset clears them. */
+    regs[0xc0014 / 4] = 7;
+    qcom_iris_vpu_preset(&io);
+    assert(regs[0xc0014 / 4] == 7 && delays == 0);
+    qcom_iris_vpu2_unhalt(&io);
+    assert(regs[0xc0014 / 4] == 4 && delays == 20);
+    qcom_iris_vpu2_unhalt(&io);
+    assert(delays == 20);
 
     uint32_t status = 0;
     boot_reply = 1;

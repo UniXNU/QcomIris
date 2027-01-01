@@ -69,6 +69,17 @@ static bool poll(const struct qcom_iris_vpu_io *io, uint32_t offset, uint32_t ma
     }
 }
 
+void qcom_iris_vpu2_unhalt(const struct qcom_iris_vpu_io *io)
+{
+    /* On Iris 2 (e.g. SM8450/SM8475), reset may leave CTL AXI/CTL clocks halted. */
+    const uint32_t config = rd(io, WRAPPER_TZ_CTL_AXI_CLOCK_CONFIG);
+    const uint32_t halt = CTL_AXI_CLK_HALT | CTL_CLK_HALT;
+    if (config & halt) {
+        wr(io, WRAPPER_TZ_CTL_AXI_CLOCK_CONFIG, config & ~halt);
+        io->delay_us(io->context, 20);
+    }
+}
+
 void qcom_iris_vpu_preset(const struct qcom_iris_vpu_io *io)
 {
     wr(io, WRAPPER_PRESET, 0);

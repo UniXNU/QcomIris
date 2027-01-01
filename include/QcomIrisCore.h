@@ -71,10 +71,13 @@ struct qcom_iris_core {
     uint32_t debug_level;   /* the firmware debug message kinds asked for at init (qcom_iris_system_debug); 0: none */
     uint8_t message[QCOM_IRIS_CORE_PKT_SIZE];
     uint8_t command[512];
+    uint8_t vpu_gen;                  /* 2 for Iris 2, 3 for Iris 3 (default) */
 };
 
 void qcom_iris_core_setup(struct qcom_iris_core *, const struct qcom_iris_core_ops *, const struct qcom_iris_vpu_io *,
                           const struct qcom_iris_queues *, volatile uint32_t *sfr, uint32_t sfr_device_addr, unsigned num_vpp_pipe);
+/* Call after setup and before init. Registered sessions inherit the generation (default 3). */
+void qcom_iris_core_set_vpu_gen(struct qcom_iris_core *, unsigned vpu_gen);
 /* iris_core_init with iris_wait_for_system_response: 0 once the firmware answered the init, the state otherwise. The caller holds
  * a get around it and puts after, as iris_open does, so an idle core power-collapses after the autosuspend delay. */
 int qcom_iris_core_init(struct qcom_iris_core *);

@@ -87,6 +87,7 @@ int main(void)
     const struct qcom_iris_segment a[3] = {{0x80000000, 4096}, {0x80001000, 8192}, {0x90000000, 4096}};
     uint32_t ia = 0, ib = 0;
     assert(!qcom_iris_mmu_map(&m, a, 3, 4096, &ia) && ia == QCOM_IRIS_IOVA_BASE && m.count == 2);
+    assert((walk(&m, ia) & 0x31c) == 0x304);   /* SH = inner, AttrIndx = normal WB */
     for (unsigned p = 0; p < 3; ++p) assert((walk(&m, ia + p * 4096) & 0x0000fffffffff000ull) == 0x80000000ull + p * 4096);
     assert((walk(&m, ia + 3 * 4096) & 0x0000fffffffff000ull) == 0x90000000ull && !walk(&m, ia + 4 * 4096));
     const struct qcom_iris_segment b[1] = {{0x88000000, 3 << 20}};
@@ -118,6 +119,22 @@ int main(void)
     assert(!qcom_iris_mmu_prepare(&small_domain, &memory, &pages, &visibility, 48));
     assert(qcom_iris_mmu_program(&small_domain, &small, 0, 0x21, 64) == -22 && small_domain.last_status == ArmSmmu4KUnsupported);
     assert(qcom_iris_mmu_program(&small_domain, &io, 0, 0x21, 64) == -22);
-    printf("mmu: prepare, program, scattered and aligned maps, walk, unmap, refusals, table page refused, disable: ok\n");
+    /* Configurable coherent walk and leaf attributes (for dma-coherent or NC-OSH platforms). */
+    static struct qcom_iris_mmu custom_domain;
+    assert(!qcom_iris_mmu_prepare(&custom_domain, &memory, &pages, &visibility, 36));
+    assert(custom_domain.context.coherent_walk == 0 && custom_domain.writeback == 1 && custom_domain.shareability == 3);
+    const struct qcom_iris_mmu_options opts = {.coherent_walk = 1, .writeback = 0, .shareability = 2};
+    qcom_iris_mmu_configure(&custom_domain, &opts);
+    assert(custom_domain.context.coherent_walk == 1 && custom_domain.writeback == 0 && custom_domain.shareability == 2);
+    assert(!qcom_iris_mmu_program(&custom_domain, &io, 0, 0x21, 64));
+    const struct qcom_iris_mmu_options defaults = {.coherent_walk = 0, .writeback = 1, .shareability = 3};
+    qcom_iris_mmu_configure(&custom_domain, &defaults);   /* a programmed bank keeps its attributes */
+    assert(custom_domain.context.coherent_walk == 1);
+    assert(!qcom_iris_mmu_map(&custom_domain, c, 1, 4096, &ic));
+    assert((walk(&custom_domain, ic) & 0x31c) == 0x200);   /* SH = outer, AttrIndx = normal NC */
+    assert(!qcom_iris_mmu_unmap(&custom_domain, ic, 4096));
+    assert(!qcom_iris_mmu_disable(&custom_domain));
+    qcom_iris_mmu_free(&custom_domain);
+    printf("mmu: prepare, configure, program, scattered and aligned maps, walk, unmap, refusals, table page refused, disable: ok\n");
     return 0;
 }
