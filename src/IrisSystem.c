@@ -50,6 +50,30 @@ uint32_t qcom_iris_system_image_version(uint8_t *buffer, uint32_t capacity, uint
     return qcom_iris_hfi_size(&w);
 }
 
+#ifndef HFI_BUFFER_SUBCACHE
+#define HFI_BUFFER_SUBCACHE 4u
+#endif
+
+uint32_t qcom_iris_system_subcaches(uint8_t *buffer, uint32_t capacity, uint32_t *header_id, uint32_t *packet_id)
+{
+    /* SM8650 (VPU33) LLCC slices: VIDSC0 (SCID=2, 512 KiB) + VIDVSP (SCID=28, 256 KiB). */
+    static const struct {uint32_t scid, size_kib;} slices[] = {
+        {2u, 512u},
+        {28u, 256u},
+    };
+    struct qcom_iris_hfi_writer w;
+    qcom_iris_hfi_begin(&w, buffer, capacity, 0, (*header_id)++);
+    for (unsigned i = 0; i < sizeof slices / sizeof slices[0]; ++i) {
+        struct qcom_iris_hfi_buffer b = {0};
+        b.type = HFI_BUFFER_SUBCACHE;
+        b.index = slices[i].scid;
+        b.buffer_size = slices[i].size_kib;
+        qcom_iris_hfi_add(&w, HFI_CMD_BUFFER, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_STRUCTURE, HFI_PORT_NONE,
+                          (*packet_id)++, &b, (uint32_t)sizeof b);
+    }
+    return qcom_iris_hfi_size(&w);
+}
+
 uint32_t qcom_iris_system_interframe_powercollapse(uint8_t *buffer, uint32_t capacity, uint32_t *header_id, uint32_t *packet_id)
 {
     struct qcom_iris_hfi_writer w;

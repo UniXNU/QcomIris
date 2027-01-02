@@ -34,7 +34,19 @@ struct qcom_iris_buffer_query {
     uint32_t bitrate_mode, frame_rc;
     uint32_t rotation;
     uint32_t drap;                /* AV1 DRAP config (fw_caps[DRAP]) */
+    bool ubwc;                    /* decoder output or encoder input uses UBWC (QC08C / QC10C) */
+    bool film_grain;              /* AV1 film grain present (forces OPB=1 split mode even with UBWC) */
+    uint32_t linear_stride;       /* optional custom linear stride in BYTES (0 = default alignment) */
+    uint32_t linear_scanline;     /* optional custom linear luma scanlines (0 = default alignment) */
+    uint8_t vpu_gen;              /* 0 or 3: VPU3 (default), 2: VPU2, 33: VPU3.3 (SM8650) */
 };
+/* Exact UBWC plane/meta geometry (QC08C / QC10C, matching Qualcomm msm_video & gralloc). */
+struct qcom_iris_ubwc_layout {
+    uint32_t y_stride, y_scanline, y_meta_stride, y_meta_scanline;
+    uint32_t uv_stride, uv_scanline, uv_meta_stride, uv_meta_scanline;
+    uint32_t y_meta_size, y_plane_size, uv_meta_size, uv_plane_size, total_size;
+};
+void qcom_iris_ubwc_layout(uint32_t width, uint32_t height, bool ten_bit, struct qcom_iris_ubwc_layout *out);
 uint32_t qcom_iris_buffer_size(const struct qcom_iris_buffer_query *, enum qcom_iris_buffer);
 uint32_t qcom_iris_buffer_count(const struct qcom_iris_buffer_query *, enum qcom_iris_buffer);
 #ifdef __cplusplus

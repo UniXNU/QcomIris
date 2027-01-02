@@ -52,6 +52,9 @@ void qcom_iris_mmu_configure(struct qcom_iris_mmu *, const struct qcom_iris_mmu_
 int qcom_iris_mmu_program(struct qcom_iris_mmu *, const ArmSmmu4KIo *, unsigned bank, unsigned asid, unsigned poll_budget);
 /* Maps the segments, in order, at one fresh device range aligned to align (a power of two, at least 4 KiB). */
 int qcom_iris_mmu_map(struct qcom_iris_mmu *, const struct qcom_iris_segment *, size_t count, uint32_t align, uint32_t *iova);
+/* Maps one fixed 4 KiB-aligned range above QCOM_IRIS_IOVA_END (e.g. SM8650 VPU3.3 fixed device pages). */
+int qcom_iris_mmu_map_fixed(struct qcom_iris_mmu *, uint32_t iova, uint64_t physical, uint64_t bytes,
+                            unsigned writeback, unsigned shareability);
 /* Unmaps a whole range qcom_iris_mmu_map returned (its address and the total bytes mapped). */
 int qcom_iris_mmu_unmap(struct qcom_iris_mmu *, uint32_t iova, uint64_t bytes);
 /* Disables the bank (the streams are unrouted first); the table pages stay the caller's until it frees them. */
