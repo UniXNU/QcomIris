@@ -7,6 +7,7 @@
 // (VtWire.h for the format):
 //   decs   the decoder list: one entry per coded format the iris media decoder offers that VideoToolbox can describe (H.264,
 //          HEVC). The guest registers each as "paravirtualized:<CMClassImplementationID>" (rating 400, above its software ones).
+//   dcap   HEVC decoder capabilities (,cod the codec type): answered with ,err and ,dca.
 //   +dec   a decoder instance (,cod the codec type, ,cid the ID): answered with ,err ,ver ,hin.
 //   dset dcop dsup   properties: taken; the supported list (dsup) names UsingHardwareAcceleratedVideoDecoder alone, which dcop
 //          answers true (esup/ecop: the encoder's, UsingHardwareAcceleratedVideoEncoder).
@@ -48,6 +49,7 @@
 #include <kern/thread.h>
 #include <stdarg.h>
 #include "VtWire.h"
+#include "VtHevcCapabilities.h"
 #include "IrisMedia.h"
 #include <pexpert/pexpert.h>
 
@@ -2781,6 +2783,24 @@ bool av1Offered() {
     return offered != 0;
 }
 
+void decoderCapabilities(Client *c, const Header &h, const uint8_t *m, uint32_t n) {
+    int32_t codec = 0;
+    if (!(h.flags & FlagRequest)) return;
+    if (!paramS32(m, n, cc(",cod"), codec) || codec != int32_t(cc("hvc1")) ||
+        !hevcOffered() || decoderDevice() == ~0u) {
+        replyStatus(c, h, -12900);
+        return;
+    }
+    Plist *p = new Plist();
+    uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(1024));
+    Writer w(buffer, 1024);
+    if (p && buffer) hevcCapabilities(w, h, *p);
+    if (p && buffer && w.ok()) sendToGuest(c, w, buffer);
+    else replyStatus(c, h, -12904);
+    delete p;
+    if (buffer) IOFree(buffer, 1024);
+}
+
 void decoderList(Client *c, const Header &h) {
     Plist *p = new Plist();
     uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(4096));
@@ -3583,6 +3603,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
     Session *s = findSession(c, h.uuid);
     switch (h.type) {
     case cc("decs"): decoderList(c, h); break;
+    case cc("dcap"): decoderCapabilities(c, h, m, n); break;
     case cc("encs"): encoderList(c, h); break;
     case cc("+enc"): createDecoder(c, h, m, n); break;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
