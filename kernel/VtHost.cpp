@@ -17,9 +17,10 @@
 //   dfrm   a frame (,frm its ID, ,sbf the sample buffer): its NAL units, from length-prefixed to Annex B (the parameter sets
 //          before the first), kept for the worker, which puts it in a free OUTPUT buffer with the frame ID as its timestamp;
 //          answered at once, asynchronous (,inf 1).
-//   dfin   answered by the worker once the frames given so far are handed over (at most two seconds later): a codec keeps
-//          frames back (the codec holds even a lone IDR), so the decoder is drained (V4L2_DEC_CMD_STOP, until a LAST buffer
-//          or EOS) and started again (V4L2_DEC_CMD_START); dinv tears the V4L2 session down; -dec forgets the instance.
+//   dfin   answered by the worker once the frames given so far are handed over (at most two seconds later). In display order a
+//          codec keeps frames back (it holds even a lone IDR), so the decoder is drained (V4L2_DEC_CMD_STOP, until a LAST buffer
+//          or EOS) and started again (V4L2_DEC_CMD_START); in decode order every frame comes out by itself, and the references
+//          stay for a player that gives a dfin after each frame (QQ's); dinv tears the V4L2 session down; -dec forgets the instance.
 //   jcap jenc jdec   the JPEG session, over the camera subsystem's encoder (see "The JPEG session").
 // Nothing here waits, on the guest's thread, for anything the guest must answer first: VideoToolboxParavirtualizationSupport
 // holds its lock across the whole send (selector 3), so a wait there for a Dbuf reply the guest cannot send would hang both.
@@ -485,6 +486,8 @@ struct Session {
     bool stopping = false, workerRunning = false;
     // The device session let go while VideoToolbox's lives on (workerMain): the dsta that started it, to start it again with.
     bool idleClosed = false, finished = false;
+    // A frame that needs earlier ones came after a dfin: the stream goes on past each (workerMain keeps the device session).
+    bool goesOn = false;
     // evict: makeRoom (or a device error) asks the worker to let the device session go as when idle; resync: frames are
     // dropped until a sync sample, which (re)starts the device session if it was let go.
     bool evict = false, resync = false;
@@ -1492,8 +1495,8 @@ int decoderCommand(Session *s, uint32_t command) {
 
 void answerFinish(Session *s) {
     if (!s->finishWanted) return;
-    // Every given frame fed and some still inside the codec: drain it (once per dfin).
-    if (s->pendingFrames && !s->draining && s->inputHead == s->inputTail && mach_absolute_time() < s->finishDeadline) {
+    // Every given frame fed and some still inside the codec: drain it (once per dfin). In decode order they are on their way out.
+    if (!s->decodeOrder && s->pendingFrames && !s->draining && s->inputHead == s->inputTail && mach_absolute_time() < s->finishDeadline) {
         s->draining = true;
         IOLockUnlock(s->lock);
         const int r = decoderCommand(s, DecCmdStop);
@@ -1633,16 +1636,22 @@ void workerMain(void *argument, wait_result_t) {
             if (s->stopping || evictNow(s) || s->eventHead != s->eventTail) break;
             // The lock screen's player reads each clip to its end with a new session and lets the old one go only much later
             // (its -dec): each held its device session, some 300 MB of the host's memory and one of the reference decoder's eight, until
-            // the host ran out (and the reference decoder refused the ninth). A session with every frame handed over after a dfin, or given
-            // none for IdleCloseMs, let its device session go. Only the first now: the player opens the next clip's session ahead,
-            // gives it its first frame (the clip's one sync sample) and nothing more for seconds -- closed then, it had nothing to
-            // start again from (11-04). Sessions left open are makeRoom's.
-            if (sessionQuiet(s) && s->finished && !s->pendingFrames) {
-                idle = true;
-                break;
-            }
+            // the host ran out (and the reference decoder refused the ninth). A session with every frame handed over after a dfin and
+            // given none for IdleCloseMs lets its device session go. One given none without a dfin stays: the player opens the next
+            // clip's session ahead, gives it its first frame (the clip's one sync sample) and nothing more for seconds -- closed
+            // then, it had nothing to start again from (11-04). One whose stream goes on past a dfin stays as well: paused, it
+            // would start again only at its next sync sample. Sessions left open are makeRoom's.
             AbsoluteTime deadline;
             clock_interval_to_deadline(IdleCloseMs, kMillisecondScale, &deadline);
+            if (sessionQuiet(s) && s->finished && !s->goesOn && !s->pendingFrames) {
+                uint64_t idleFor;
+                nanoseconds_to_absolutetime(uint64_t(IdleCloseMs) * 1000000, &idleFor);
+                if (mach_absolute_time() - s->lastInputAt >= idleFor) {
+                    idle = true;
+                    break;
+                }
+                if (s->lastInputAt + idleFor < deadline) deadline = s->lastInputAt + idleFor;
+            }
             if (!s->decodeOrder && sessionQuiet(s) && s->pendingFrames && s->captureStreaming && !s->idleDrained) {
                 uint64_t idleFor;
                 nanoseconds_to_absolutetime(uint64_t(IdleDrainMs) * 1000000, &idleFor);
@@ -4172,6 +4181,7 @@ int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, uint64_t reques
 int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     IOLockLock(s->lock);   // the worker's idle close reads them
     s->lastInputAt = mach_absolute_time();
+    const bool wasFinished = s->finished;
     s->finished = false;
     s->idleDrained = false;
     IOLockUnlock(s->lock);
@@ -4182,6 +4192,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     if (!param(m, n, cc(",sbf"), sbf) || !find(sbf.value, sbf.size, cc("sbuf"), sbuf) || !find(sbuf.body, sbuf.size, cc("sdat"), sdat))
         return -12902;
     const bool sync = syncSample(s, sdat.body, sdat.body + sdat.size);
+    if (wasFinished && !sync) s->goesOn = true;
     // Its device session let go, or behind: nothing till a sync sample, which (re)starts the device session as the dsta did.
     // A session let go with every frame since its last sync sample kept starts again at any frame, from those.
     if (s->resync) {
