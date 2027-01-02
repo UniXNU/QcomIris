@@ -308,10 +308,19 @@ static int apply_setter(struct qcom_iris_session *s, enum qcom_iris_cap id)
     case SetLtrCountGen2: {
         const uint32_t count = cap_value(s, id);
         if (!count) return -EINVAL_;
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+        /* Experimental opt-in path: allow LTR count under HFI_RC_OFF for macOS client-RC;
+         * SM8550 vpu30_4v firmware acceptance of LTR_COUNT + HFI_RC_OFF requires device validation. */
+        if (s->hfi_rc_type == HFI_RC_CBR_VFR || s->hfi_rc_type == HFI_RC_CBR_CFR) {
+            s->caps[QcomIrisCapLtrCount].value = 0;
+            return -EINVAL_;
+        }
+#else
         if (s->hfi_rc_type == HFI_RC_CBR_VFR || s->hfi_rc_type == HFI_RC_CBR_CFR || s->hfi_rc_type == HFI_RC_OFF) {
             s->caps[QcomIrisCapLtrCount].value = 0;
             return -EINVAL_;
         }
+#endif
         return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, count);
     }
     case SetUseAndMarkLtr: {
@@ -320,7 +329,13 @@ static int apply_setter(struct qcom_iris_session *s, enum qcom_iris_cap id)
         return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, cap_value(s, id));
     }
     case SetLayerType: {
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+        /* Experimental opt-in path: allow HIER_P_SLIDING_WINDOW under HFI_RC_OFF;
+         * SM8550 vpu30_4v firmware acceptance requires physical hardware verification. */
+        if (s->hfi_rc_type == HFI_RC_CQ) return -EINVAL_;
+#else
         if (s->hfi_rc_type == HFI_RC_CQ || s->hfi_rc_type == HFI_RC_OFF) return -EINVAL_;
+#endif
         uint32_t type;
         if (h264(s)) {
             if (!cap_value(s, QcomIrisCapLayerEnable) || !cap_value(s, QcomIrisCapLayerCountH264)) return -EINVAL_;
@@ -363,6 +378,30 @@ static int apply_setter(struct qcom_iris_session *s, enum qcom_iris_cap id)
     }
 }
 /* the loop of iris_set_properties after the config params: every capability with a setter, errors ignored as there */
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+static int apply_caps(struct qcom_iris_session *s)
+{
+    /* When the encoder bitstream port is already streaming (e.g. mid-stream raw port
+     * STREAMOFF/SFMT/STREAMON on pixel-range change), config_params() already updated
+     * raw port color/geometry; do not replay static OUT-port or per-frame controls. */
+    if (s->encoder && output_streaming(s)) return 0;
+    for (unsigned id = 1; id < QcomIrisCapMax; ++id) {
+        /* The output order is the firmware's own unless the client asked: nothing is sent for a session that did not. */
+        if (id == QcomIrisCapOutputOrder && !client_set(s, QcomIrisCapOutputOrder)) continue;
+        /* AV1-only input-port capabilities must not be sent on non-AV1 codecs (avoids clobbering HEVC HFI_PROP_TIER). */
+        if ((id == QcomIrisCapTierAv1 || id == QcomIrisCapDrap || id == QcomIrisCapEnhLayerCount) &&
+            s->codec != QcomIrisCodecAv1) continue;
+        /* Per-frame one-shot/dynamic controls are driven per-frame by ioctl, never replayed on STREAMON. */
+        if (id == QcomIrisCapRequestSyncFrame || id == QcomIrisCapMarkLtr || id == QcomIrisCapUseLtr) continue;
+        if (s->caps[id].valid && s->caps[id].setter) {
+            const int r = apply_setter(s, (enum qcom_iris_cap)id);
+            /* Propagate HFI transport failures on encoder sessions; ignore -EINVAL_ for inapplicable caps. */
+            if (s->encoder && r && r != -EINVAL_) return r;
+        }
+    }
+    return 0;
+}
+#else
 static void apply_caps(struct qcom_iris_session *s)
 {
     for (unsigned id = 1; id < QcomIrisCapMax; ++id) {
@@ -374,6 +413,7 @@ static void apply_caps(struct qcom_iris_session *s)
         if (s->caps[id].valid && s->caps[id].setter) (void)apply_setter(s, (enum qcom_iris_cap)id);
     }
 }
+#endif
 
 void qcom_iris_session_init(struct qcom_iris_session *s, const struct qcom_iris_session_ops *ops, uint32_t *header_id,
                             uint32_t *packet_id, uint32_t session_id, bool encoder, enum qcom_iris_codec codec, uint32_t num_vpp_pipe)
@@ -749,8 +789,12 @@ static int set_properties(struct qcom_iris_session *s, bool input)
 {
     const int r = config_params(s, input);
     if (r) return r;
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    return apply_caps(s);
+#else
     apply_caps(s);
     return 0;
+#endif
 }
 
 /* iris_hfi_gen2_subscribe_change_param (decoder only) */

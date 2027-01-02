@@ -44,8 +44,20 @@ enum { kIOMemoryIncoherentIOFlush = 1, kMillisecondScale = 1000000 };
 extern task_t kernel_task;
 task_t current_task(void);
 
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+extern "C" int vt_stub_should_fail_iomalloc(void);
+static inline void *IOMalloc(size_t n) {
+    if (vt_stub_should_fail_iomalloc()) return nullptr;
+    return malloc(n ? n : 1);
+}
+static inline void *IOMallocZero(size_t n) {
+    if (vt_stub_should_fail_iomalloc()) return nullptr;
+    return calloc(1, n ? n : 1);
+}
+#else
 static inline void *IOMalloc(size_t n) { return malloc(n ? n : 1); }
 static inline void *IOMallocZero(size_t n) { return calloc(1, n ? n : 1); }
+#endif
 static inline void IOFree(void *p, size_t) { free(p); }
 static inline void IOSleep(unsigned ms) { usleep(ms * 1000u); }
 static inline void IOLog(const char *, ...) {}
