@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Native macOS AppleAVD (AppleAVDUserClient) & AppleAVE2Driver (AppleAVE2UserClient) IOKit drivers
-// backed by Qualcomm Iris VPU (VPU3.0 / VPU3.3 / HFI Gen2) via IrisMedia.h.
+// Native macOS AppleAVD (AppleAVDUserClient) & AppleAVE2Driver (AppleAVE2UserClient) IOKit bridge
+// backed by Qualcomm Iris VPU via IrisMedia.h.
 //
-// Publishes stock Apple IOKit service/user-client classes directly driven by Apple's signed
-// /System/Library/Video/Plug-Ins/AppleVideoDecoder.bundle and AppleVideoEncoder.bundle inside
-// VTDecoderXPCService and VTEncoderXPCService (permitted natively by VTDecoderSandboxProfile.sb,
-// VTEncoderSandboxProfile.sb, and browser GPU sandboxes such as Chrome with zero paravirtualization
-// bridge, zero third-party VideoToolbox plug-ins, and zero sandbox workarounds).
+// Publishes stock macOS IOKit service/user-client classes permitted natively by Apple's
+// VTDecoderSandboxProfile.sb ("AppleAVDUserClient") and VTEncoderSandboxProfile.sb
+// ("AppleAVE2UserClient") with zero paravirtualization layer and zero process-name sandbox hacks.
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOKitKeys.h>
@@ -32,10 +30,14 @@
 
 extern kmod_info_t g_kernel_kmod_info;
 
+// Optional C++ linkage from QcomIrisDevice.h (weak so non-coherent platforms default to false)
+bool QcomIrisDeviceCoherent(void) __attribute__((weak_import));
+
 extern "C" {
 int proc_selfpid(void);
 ipc_space_t get_task_ipcspace(task_t task);
 kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
+kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority, thread_t *new_thread);
 
 // Telemetry exported via kern.iris_apple_video_stats
 // [0]=stage (2=published), [1]=decOpens, [2]=decSessions, [3]=decFramesIn,
@@ -43,9 +45,137 @@ kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 // [8]=encOpens, [9]=encSessions, [10]=encFramesIn, [11]=encFramesOut,
 // [12]=encZeroCopyFrames, [13]=encErrors, [14]=lastErrStage, [15]=lastErrCode
 volatile int32_t qcom_iris_apple_video_stats[16];
+// Optional Video UBWC mode control (kern.iris_apple_video_ubwc: 0=linear, 1=auto, 2=force-ubwc; active only when board hooks are registered)
+volatile int32_t qcom_iris_apple_video_ubwc = 1;
+volatile uint32_t qcom_iris_apple_video_ext_stats[4]; // [0]=decUbwcFrames, [1]=decAsyncCopyFrames, [2]=encCopyFrames, [3]=encUbwcFrames
+
+static const QcomIrisVideoUbwcHooks *gUbwcHooks = nullptr;
+
+void qcom_iris_apple_video_set_ubwc_hooks(const struct QcomIrisVideoUbwcHooks *hooks) {
+    __atomic_store_n(&gUbwcHooks, hooks, __ATOMIC_RELEASE);
+}
 }
 
 namespace {
+
+inline const QcomIrisVideoUbwcHooks *ubwcHooks() {
+    return __atomic_load_n(&gUbwcHooks, __ATOMIC_ACQUIRE);
+}
+inline bool irisVideoNoteUbwc(uint64_t anchorPa, uint64_t sessionId,
+                              IOMemoryDescriptor *compDesc, const QcomIrisVideoUbwcInfo *info) {
+    auto *h = ubwcHooks();
+    return h && h->note_ubwc && h->note_ubwc(anchorPa, sessionId, compDesc, info);
+}
+inline bool irisVideoNoteUbwcEx(uint64_t anchorPa, uint64_t sessionId,
+                                IOMemoryDescriptor *compDesc, const QcomIrisVideoUbwcInfo *info,
+                                IOMemoryDescriptor *dstMem, const QcomIrisVideoLinearTarget *target) {
+    auto *h = ubwcHooks();
+    return h && h->note_ubwc_ex && h->note_ubwc_ex(anchorPa, sessionId, compDesc, info, dstMem, target);
+}
+inline void irisVideoClearUbwcByAnchor(uint64_t anchorPa) {
+    auto *h = ubwcHooks();
+    if (h && h->clear_by_anchor) h->clear_by_anchor(anchorPa);
+}
+inline void irisVideoDetachUbwcSession(uint64_t sessionId, uint32_t maxOrphans) {
+    auto *h = ubwcHooks();
+    if (h && h->detach_session) h->detach_session(sessionId, maxOrphans);
+}
+inline void irisVideoReleaseUbwcSlot(uint64_t anchorPa, uint64_t compId) {
+    auto *h = ubwcHooks();
+    if (h && h->release_slot) h->release_slot(anchorPa, compId);
+}
+inline bool irisVideoRetainUbwc(uint64_t anchorPa, IOMemoryDescriptor **outCompDesc,
+                                QcomIrisVideoUbwcInfo *outInfo) {
+    auto *h = ubwcHooks();
+    return h && h->retain_ubwc && h->retain_ubwc(anchorPa, outCompDesc, outInfo);
+}
+inline bool irisVideoQueryUbwc(uint64_t anchorPa, QcomIrisVideoUbwcInfo *outInfo) {
+    auto *h = ubwcHooks();
+    return h && h->query_ubwc && h->query_ubwc(anchorPa, outInfo);
+}
+inline void irisVideoNoteHwConsumer(uint64_t anchorPa) {
+    auto *h = ubwcHooks();
+    if (h && h->note_hw_consumer) h->note_hw_consumer(anchorPa);
+}
+inline bool irisVideoHasHwConsumer(uint64_t anchorPa) {
+    auto *h = ubwcHooks();
+    return h && h->has_hw_consumer && h->has_hw_consumer(anchorPa);
+}
+inline bool irisVideoSlotHwConsumed(uint64_t anchorPa, uint64_t compId) {
+    auto *h = ubwcHooks();
+    return h && h->slot_hw_consumed && h->slot_hw_consumed(anchorPa, compId);
+}
+inline bool irisVideoMaterializerReady() {
+    auto *h = ubwcHooks();
+    return h && h->materializer_ready && h->materializer_ready();
+}
+inline bool irisVideoMaterializeByAnchor(uint64_t anchorPa) {
+    auto *h = ubwcHooks();
+    return h && h->materialize_by_anchor && h->materialize_by_anchor(anchorPa);
+}
+inline void irisVideoRegisterCpuReaderCb(qcom_iris_video_cpu_reader_cb_t cb) {
+    auto *h = ubwcHooks();
+    if (h && h->register_cpu_reader_cb) h->register_cpu_reader_cb(cb);
+}
+inline uint32_t irisVideoMatStat(unsigned idx) {
+    auto *h = ubwcHooks();
+    return (h && h->mat_stats) ? __atomic_load_n(&h->mat_stats[idx], __ATOMIC_RELAXED) : 0u;
+}
+inline bool computeVideoUbwcLayout(uint32_t format, uint32_t width, uint32_t height,
+                                   QcomIrisVideoUbwcInfo &out) {
+    if (!width || !height || width > 16384u || height > 16384u) return false;
+    auto alignUp = [](uint32_t v, uint32_t a) -> uint32_t { return (v + a - 1u) / a * a; };
+    auto ceilDiv = [](uint32_t v, uint32_t d) -> uint32_t { return (v + d - 1u) / d; };
+    uint32_t yMetaStride = 0, yMetaH = 0, yStride = 0, yScan = 0;
+    uint32_t uvMetaStride = 0, uvMetaH = 0, uvStride = 0, uvScan = 0;
+    const uint32_t uvW = ceilDiv(width, 2u), uvH = ceilDiv(height, 2u);
+    if (format == kQcomIrisVideoUbwcNv12) {
+        yMetaStride  = alignUp(ceilDiv(width, 32u), 64u);
+        yMetaH       = alignUp(ceilDiv(height, 8u), 16u);
+        yStride      = alignUp(width, 128u);
+        yScan        = alignUp(height, 32u);
+        uvMetaStride = alignUp(ceilDiv(uvW, 16u), 64u);
+        uvMetaH      = alignUp(ceilDiv(uvH, 8u), 16u);
+        uvStride     = alignUp(width, 128u);
+        uvScan       = alignUp(uvH, 32u);
+    } else if (format == kQcomIrisVideoUbwcTp10) {
+        yMetaStride  = alignUp(ceilDiv(width, 48u), 64u);
+        yMetaH       = alignUp(ceilDiv(height, 4u), 16u);
+        const uint32_t w192 = alignUp(width, 192u);
+        yStride      = alignUp((w192 / 3u) * 4u, 256u);
+        yScan        = alignUp(height, 16u);
+        uvMetaStride = alignUp(ceilDiv(uvW, 24u), 64u);
+        uvMetaH      = alignUp(ceilDiv(uvH, 4u), 16u);
+        uvStride     = yStride;
+        uvScan       = alignUp(uvH, 16u);
+    } else {
+        return false;
+    }
+    if (!yStride || yStride > 0xffffu || !uvStride || uvStride > 0xffffu ||
+        !yMetaStride || yMetaStride > 0xffffu || !uvMetaStride || uvMetaStride > 0xffffu)
+        return false;
+    const uint64_t yMetaSz64  = (uint64_t(yMetaStride) * uint64_t(yMetaH) + 4095ull) & ~4095ull;
+    const uint64_t yPlaneSz64 = (uint64_t(yStride) * uint64_t(yScan) + 4095ull) & ~4095ull;
+    const uint64_t uvMetaSz64 = (uint64_t(uvMetaStride) * uint64_t(uvMetaH) + 4095ull) & ~4095ull;
+    const uint64_t uvPlaneSz64 = (uint64_t(uvStride) * uint64_t(uvScan) + 4095ull) & ~4095ull;
+    const uint64_t total64 = yMetaSz64 + yPlaneSz64 + uvMetaSz64 + uvPlaneSz64;
+    if (!yMetaSz64 || !yPlaneSz64 || !uvMetaSz64 || !uvPlaneSz64 || total64 > (64ull << 20))
+        return false;
+    out.format = format; out.width = width; out.height = height; out.totalBytes = uint32_t(total64);
+    out.yMetaOffset = 0u; out.yMetaStride = yMetaStride; out.yMetaSize = uint32_t(yMetaSz64);
+    out.yPixelOffset = uint32_t(yMetaSz64); out.yStride = yStride; out.yPlaneSize = uint32_t(yPlaneSz64);
+    out.uvMetaOffset = uint32_t(yMetaSz64 + yPlaneSz64); out.uvMetaStride = uvMetaStride; out.uvMetaSize = uint32_t(uvMetaSz64);
+    out.uvPixelOffset = uint32_t(yMetaSz64 + yPlaneSz64 + uvMetaSz64); out.uvStride = uvStride; out.uvPlaneSize = uint32_t(uvPlaneSz64);
+    return true;
+}
+
+inline bool irisCoherent() {
+    return (&QcomIrisDeviceCoherent != nullptr) && QcomIrisDeviceCoherent();
+}
+
+inline uint32_t alignUpU32Local(uint32_t v, uint32_t a) {
+    return (v + a - 1u) / a * a;
+}
 
 constexpr uint32_t cc(const char s[5]) {
     return (uint32_t(uint8_t(s[0])) << 24) | (uint32_t(uint8_t(s[1])) << 16) |
@@ -69,6 +199,7 @@ enum : uint32_t {
     CidMinBuffersForCapture = 0x00980927,
     CidDecDisplayDelay = 0x00990b8d,
     CidDecDisplayDelayEnable = 0x00990b8e,
+    CidEncBFrames = 0x009909ca,
     CidEncGopSize = 0x009909cb,
     CidEncBitrateMode = 0x009909ce,
     CidEncBitrate = 0x009909cf,
@@ -78,12 +209,16 @@ enum : uint32_t {
     CidEncH264Profile = 0x00990a6b,
     CidEncHevcProfile = 0x00990b6d,
     CidEncHevcTier = 0x00990b6f,
-    CidEncPrependSpsPpsToIdr = 0x00990b84,
     CidEncFrameRate = 0x00990f01,
     CidEncRealTime = 0x00990f02,
     CidEncFrameRateQ16 = 0x00990f03,
     CidEncQuality = 0x00990f04,
     CidEncColorInfo = 0x00990f05,
+    CidSessionPriority = 0x00990f06,
+    FourccNv12 = 0x3231564eu,
+    FourccP010 = 0x30313050u,
+    FourccQc08c = 0x43383051u,
+    FourccQc10c = 0x43303151u,
     DecCmdStart = 0, DecCmdStop = 1,
     EncCmdStart = 0, EncCmdStop = 1,
     MediaEvtError = 0, MediaEvtDqbuf = 1, MediaEvtEvent = 2,
@@ -114,11 +249,17 @@ struct V4l2Event {
     int64_t sec;
 };
 
-constexpr unsigned kOutputBuffers = 4;
-constexpr unsigned kMaxCaptureBuffers = 16;
-constexpr unsigned kCaptureInFlight = 6;
-constexpr unsigned kMaxSurfaceCache = 64;
+constexpr unsigned kDecOutputBuffers = 8;
+constexpr unsigned kEncOutputBuffers = 12;
+constexpr unsigned kEncCaptureBuffers = 12;
+constexpr unsigned kMaxCaptureBuffers = 32;
+constexpr unsigned kDecBounceCaptures = 8;
+constexpr unsigned kDecDirectCaptures = 24;
+constexpr unsigned kDecUbwcCaptures = 28;
+constexpr unsigned kMaxSurfaceCache = 96;
+constexpr unsigned kMaxMappedSurfaces = 48;
 constexpr uint32_t kDecOutputBytes = 4u << 20;
+volatile uint64_t gNextUbwcSessionId = 0;
 
 void recordErr(uint32_t stage, int32_t code, bool enc = false) {
     if (enc) __atomic_fetch_add(&qcom_iris_apple_video_stats[13], 1, __ATOMIC_RELAXED);
@@ -332,13 +473,43 @@ bool createGlobalSurface(IOUserClient *client, uint32_t allocBytes, SurfaceView 
     return ok;
 }
 
+struct SurfaceMapRef {
+    IOMemoryDescriptor *mem = nullptr;
+    IOMemoryMap *map = nullptr;
+    uint8_t *kva = nullptr;
+    uint64_t base = 0;
+    uint64_t size = 0;
+    uint64_t pa0 = 0;
+    volatile uint32_t refs = 1u;
+
+    void retain() { __atomic_fetch_add(&refs, 1u, __ATOMIC_RELAXED); }
+    void release() {
+        if (__atomic_sub_fetch(&refs, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            OSSafeReleaseNULL(map);
+            if (mem) {
+                mem->complete();
+                mem->release();
+                mem = nullptr;
+            }
+            SurfaceMapRef *self = this;
+            IOFreeType(self, SurfaceMapRef);
+        }
+    }
+};
+
 struct SurfaceCache {
     IOLock *lock = nullptr;
     IOUserClient *surfaces = nullptr;
     IOUserClient *holder = nullptr;
     task_t task = TASK_NULL;
     int pid = 0;
-    struct Entry { uint32_t id; SurfaceView view; uint64_t seq; } entries[kMaxSurfaceCache] = {};
+    struct Entry {
+        uint32_t id = 0;
+        SurfaceView view = {};
+        uint64_t seq = 0;
+        SurfaceMapRef *mapping = nullptr;
+        uint64_t mapSeq = 0;
+    } entries[kMaxSurfaceCache] = {};
     unsigned count = 0;
     uint64_t seq = 0;
 
@@ -349,15 +520,28 @@ struct SurfaceCache {
     }
 
     void teardown() {
+        SurfaceMapRef *toDrop[kMaxSurfaceCache] = {};
+        unsigned dropN = 0;
+        IOUserClient *oldSurfaces = nullptr;
+        IOUserClient *oldHolder = nullptr;
         if (lock) IOLockLock(lock);
-        if (surfaces) {
-            surfaces->clientClose();
-            OSSafeReleaseNULL(surfaces);
+        for (unsigned i = 0; i < count; ++i) {
+            if (entries[i].mapping) {
+                toDrop[dropN++] = entries[i].mapping;
+                entries[i].mapping = nullptr;
+            }
         }
-        OSSafeReleaseNULL(holder);
+        oldSurfaces = surfaces; surfaces = nullptr;
+        oldHolder = holder; holder = nullptr;
         count = 0;
         seq = 0;
         if (lock) IOLockUnlock(lock);
+        for (unsigned i = 0; i < dropN; ++i) toDrop[i]->release();
+        if (oldSurfaces) {
+            oldSurfaces->clientClose();
+            oldSurfaces->release();
+        }
+        OSSafeReleaseNULL(oldHolder);
     }
 
     void destroy() {
@@ -367,6 +551,7 @@ struct SurfaceCache {
 
     bool lookup(uint32_t id, SurfaceView &view, bool preferHolder) {
         if (!lock || !id) return false;
+        SurfaceMapRef *evicted = nullptr;
         IOLockLock(lock);
         for (unsigned i = 0; i < count; ++i) {
             if (entries[i].id == id) {
@@ -393,17 +578,115 @@ struct SurfaceCache {
         }
         if (ok) {
             if (count < kMaxSurfaceCache) {
-                entries[count++] = {id, view, ++seq};
+                entries[count++] = {id, view, ++seq, nullptr, 0};
             } else {
                 unsigned victim = 0;
                 for (unsigned i = 1; i < kMaxSurfaceCache; ++i)
                     if (entries[i].seq < entries[victim].seq) victim = i;
+                evicted = entries[victim].mapping;
+                entries[victim].mapping = nullptr;
                 releaseSurfaceRef(surfaces, entries[victim].id);
-                entries[victim] = {id, view, ++seq};
+                entries[victim] = {id, view, ++seq, nullptr, 0};
             }
         }
         IOLockUnlock(lock);
+        if (evicted) evicted->release();
         return ok;
+    }
+
+    bool lookupMapped(uint32_t id, SurfaceView &view, SurfaceMapRef *&outMap, bool preferHolder) {
+        outMap = nullptr;
+        if (!lock || !id || !task) return false;
+        if (!lookup(id, view, preferHolder)) return false;
+
+        IOLockLock(lock);
+        for (unsigned i = 0; i < count; ++i) {
+            if (entries[i].id == id) {
+                SurfaceMapRef *m = entries[i].mapping;
+                if (m && m->base == entries[i].view.base && m->size == entries[i].view.size) {
+                    entries[i].seq = ++seq;
+                    entries[i].mapSeq = seq;
+                    m->retain();
+                    view = entries[i].view;
+                    outMap = m;
+                    IOLockUnlock(lock);
+                    return true;
+                }
+                break;
+            }
+        }
+        IOLockUnlock(lock);
+
+        IOMemoryDescriptor *mem = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, task);
+        if (!mem || mem->prepare() != kIOReturnSuccess) {
+            OSSafeReleaseNULL(mem);
+            return false;
+        }
+        IOMemoryMap *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+        uint8_t *kva = map ? reinterpret_cast<uint8_t *>(map->getVirtualAddress()) : nullptr;
+        if (!kva) {
+            OSSafeReleaseNULL(map);
+            mem->complete();
+            mem->release();
+            return false;
+        }
+        SurfaceMapRef *fresh = IOMallocType(SurfaceMapRef);
+        if (!fresh) {
+            OSSafeReleaseNULL(map);
+            mem->complete();
+            mem->release();
+            return false;
+        }
+        IOByteCount segLen = 0;
+        const addr64_t phys = mem->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+        fresh->mem = mem;
+        fresh->map = map;
+        fresh->kva = kva;
+        fresh->base = view.base;
+        fresh->size = view.size;
+        fresh->pa0 = (phys && !(phys & 4095ULL)) ? uint64_t(phys) : 0ULL;
+        fresh->refs = 2u; // 1 for cache + 1 for caller
+
+        SurfaceMapRef *toDrop[2] = {};
+        unsigned dropN = 0;
+        bool installed = false;
+        IOLockLock(lock);
+        unsigned mappedN = 0;
+        unsigned oldestIdx = kMaxSurfaceCache;
+        for (unsigned i = 0; i < count; ++i) {
+            if (entries[i].mapping) {
+                ++mappedN;
+                if (entries[i].id != id &&
+                    (oldestIdx == kMaxSurfaceCache || entries[i].mapSeq < entries[oldestIdx].mapSeq)) {
+                    oldestIdx = i;
+                }
+            }
+        }
+        for (unsigned i = 0; i < count; ++i) {
+            if (entries[i].id == id && entries[i].view.base == view.base && entries[i].view.size == view.size) {
+                if (entries[i].mapping) {
+                    // Concurrent install won; drop our cache ref and use fresh for caller (or theirs).
+                    toDrop[dropN++] = fresh; // drops 1 ref -> caller still owns 1
+                    installed = false;
+                } else {
+                    if (mappedN >= kMaxMappedSurfaces && oldestIdx < count) {
+                        toDrop[dropN++] = entries[oldestIdx].mapping;
+                        entries[oldestIdx].mapping = nullptr;
+                    }
+                    entries[i].mapping = fresh;
+                    entries[i].seq = ++seq;
+                    entries[i].mapSeq = seq;
+                    installed = true;
+                }
+                break;
+            }
+        }
+        if (!installed && dropN == 0u) toDrop[dropN++] = fresh;
+        IOLockUnlock(lock);
+
+        for (unsigned i = 0; i < dropN; ++i) toDrop[i]->release();
+        outMap = fresh;
+        return true;
     }
 
     bool lookupAny(uint32_t id, SurfaceView &view) {
@@ -426,11 +709,118 @@ struct SurfaceCache {
                 if (holder) ok = lookupSurfaceAny(surfaces, id, view, holder);
             }
         }
-        if (ok && count < kMaxSurfaceCache) {
-            entries[count++] = {id, view, ++seq};
+        if (ok) {
+            if (count < kMaxSurfaceCache) {
+                entries[count++] = {id, view, ++seq, nullptr, 0};
+            } else {
+                unsigned victim = 0;
+                for (unsigned i = 1; i < kMaxSurfaceCache; ++i)
+                    if (entries[i].seq < entries[victim].seq) victim = i;
+                SurfaceMapRef *evicted = entries[victim].mapping;
+                entries[victim].mapping = nullptr;
+                releaseSurfaceRef(surfaces, entries[victim].id);
+                entries[victim] = {id, view, ++seq, nullptr, 0};
+                IOLockUnlock(lock);
+                if (evicted) evicted->release();
+                return true;
+            }
         }
         IOLockUnlock(lock);
         return ok;
+    }
+
+    bool lookupAnyMapped(uint32_t id, SurfaceView &view, SurfaceMapRef *&outMap) {
+        outMap = nullptr;
+        if (!lock || !id || !task) return false;
+        if (!lookupAny(id, view)) return false;
+
+        IOLockLock(lock);
+        for (unsigned i = 0; i < count; ++i) {
+            if (entries[i].id == id) {
+                SurfaceMapRef *m = entries[i].mapping;
+                if (m && m->base == entries[i].view.base && m->size == entries[i].view.size) {
+                    entries[i].seq = ++seq;
+                    entries[i].mapSeq = seq;
+                    m->retain();
+                    view = entries[i].view;
+                    outMap = m;
+                    IOLockUnlock(lock);
+                    return true;
+                }
+                break;
+            }
+        }
+        IOLockUnlock(lock);
+
+        IOMemoryDescriptor *mem = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, task);
+        if (!mem || mem->prepare() != kIOReturnSuccess) {
+            OSSafeReleaseNULL(mem);
+            return false;
+        }
+        IOMemoryMap *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+        uint8_t *kva = map ? reinterpret_cast<uint8_t *>(map->getVirtualAddress()) : nullptr;
+        if (!kva) {
+            OSSafeReleaseNULL(map);
+            mem->complete();
+            mem->release();
+            return false;
+        }
+        SurfaceMapRef *fresh = IOMallocType(SurfaceMapRef);
+        if (!fresh) {
+            OSSafeReleaseNULL(map);
+            mem->complete();
+            mem->release();
+            return false;
+        }
+        IOByteCount segLen = 0;
+        const addr64_t phys = mem->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+        fresh->mem = mem;
+        fresh->map = map;
+        fresh->kva = kva;
+        fresh->base = view.base;
+        fresh->size = view.size;
+        fresh->pa0 = (phys && !(phys & 4095ULL)) ? uint64_t(phys) : 0ULL;
+        fresh->refs = 2u;
+
+        SurfaceMapRef *toDrop[2] = {};
+        unsigned dropN = 0;
+        bool installed = false;
+        IOLockLock(lock);
+        unsigned mappedN = 0;
+        unsigned oldestIdx = kMaxSurfaceCache;
+        for (unsigned i = 0; i < count; ++i) {
+            if (entries[i].mapping) {
+                ++mappedN;
+                if (entries[i].id != id &&
+                    (oldestIdx == kMaxSurfaceCache || entries[i].mapSeq < entries[oldestIdx].mapSeq)) {
+                    oldestIdx = i;
+                }
+            }
+        }
+        for (unsigned i = 0; i < count; ++i) {
+            if (entries[i].id == id && entries[i].view.base == view.base && entries[i].view.size == view.size) {
+                if (entries[i].mapping) {
+                    toDrop[dropN++] = fresh;
+                    installed = false;
+                } else {
+                    if (mappedN >= kMaxMappedSurfaces && oldestIdx < count) {
+                        toDrop[dropN++] = entries[oldestIdx].mapping;
+                        entries[oldestIdx].mapping = nullptr;
+                    }
+                    entries[i].mapping = fresh;
+                    entries[i].seq = ++seq;
+                    entries[i].mapSeq = seq;
+                    installed = true;
+                }
+                break;
+            }
+        }
+        if (!installed && dropN == 0u) toDrop[dropN++] = fresh;
+        IOLockUnlock(lock);
+
+        for (unsigned i = 0; i < dropN; ++i) toDrop[i]->release();
+        outMap = fresh;
+        return true;
     }
 
     bool createGlobal(uint32_t allocBytes, SurfaceView &view) {
@@ -450,13 +840,578 @@ struct SurfaceCache {
     }
 };
 
+// --- Parallel ARM64 cache-coherent stripe copy & pixel-format pack pool ---------------------
+inline uintptr_t dcacheLineSize() {
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    const uintptr_t line = uintptr_t(4u) << ((ctr >> 16) & 15u);
+    return line >= 32u ? line : 64u;
+}
+
+inline void dcacheCivacRange(const void *ptr, size_t len) {
+    if (!ptr || !len) return;
+    const uintptr_t line = dcacheLineSize();
+    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr) & ~(line - 1u);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + len;
+    for (uintptr_t a = start; a < end; a += line)
+        __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+    __asm__ volatile("dsb ish" ::: "memory");
+}
+
+inline void dcacheCvacLines(const void *ptr, size_t len) {
+    if (!ptr || !len) return;
+    const uintptr_t line = dcacheLineSize();
+    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr) & ~(line - 1u);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + len;
+    for (uintptr_t a = start; a < end; a += line)
+        __asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
+}
+
+inline void dcacheCvacRange(const void *ptr, size_t len) {
+    if (!ptr || !len) return;
+    dcacheCvacLines(ptr, len);
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+struct CopyJob {
+    enum Mode : uint8_t {
+        DecCopy = 0,
+        EncUnpackP420ToP010 = 1,
+        EncUnpackP420ToNv12 = 2,
+        EncBgraToNv12 = 3,
+    };
+    const uint8_t *luma = nullptr;
+    const uint8_t *chroma = nullptr;
+    uint8_t *dstY = nullptr;
+    uint8_t *dstUV = nullptr;
+    uint32_t w = 0, h = 0, cRows = 0;
+    uint32_t captureStride = 0; // src plane 0 stride (and plane 1 stride for DecCopy)
+    uint32_t srcBpr1 = 0;       // src plane 1 stride (if non-zero, overrides captureStride for chroma)
+    uint64_t dstBpr0 = 0, dstBpr1 = 0;
+    uint32_t dstRowBytes0 = 0, dstRowBytes1 = 0; // sub-tile written bytes per row (0 => full dstBpr)
+    bool p010 = false, wide = false, packed10 = false;
+    bool fastMemcpy = false;
+    bool srcCoherent = false;
+    bool skipDstCvac = false;
+    Mode mode = DecCopy;
+};
+
+struct CopyProf {
+    uint64_t frames = 0;
+    uint64_t totalNs = 0;
+    uint64_t civacNs = 0;
+    uint64_t copyNs = 0;
+    uint64_t cvacNs = 0;
+    uint32_t lastFmt = 0;
+    uint32_t lastTotalUs = 0;
+    uint32_t lastCivacUs = 0;
+    uint32_t lastCopyUs = 0;
+    uint32_t lastCvacUs = 0;
+    uint32_t lastMainChunks = 0;
+    uint32_t lastAligned = 0;
+};
+CopyProf gCopyProf;
+
+inline uint64_t nowNs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
+void copyRowPixels(uint8_t *out, const uint8_t *in, uint32_t samples, uint64_t room,
+                   bool p010, bool wide, bool packed10) {
+    if (packed10) {
+        // Apple 'p420' (0x70343230): 3 x 10-bit samples packed into 32-bit LE word:
+        // word = s0 | (s1 << 10) | (s2 << 20) (verified via CoreVideo BlackBlock 0x04010040 / 0x20080200).
+        uint32_t *wdst = reinterpret_cast<uint32_t *>(out);
+        const uint32_t maxWords = uint32_t(room / 4u);
+        const uint32_t words = ((samples + 2u) / 3u) < maxWords ? ((samples + 2u) / 3u) : maxWords;
+        if (p010) {
+            const uint16_t *wsrc = reinterpret_cast<const uint16_t *>(in);
+            uint32_t g = 0;
+            if (((uintptr_t(out) | uintptr_t(in)) & 15u) == 0u) {
+                const uint32_t fullWords = samples / 3u;
+                const uint32_t usableWords = fullWords < words ? fullWords : words;
+                uint32_t blk24 = usableWords / 8u;
+                if (blk24) {
+                    const uint8_t *sPtr = in;
+                    uint8_t *dPtr = out;
+                    uint32_t cnt = blk24;
+                    __asm__ volatile(
+                        "1:\n\t"
+                        "ld3   {v0.8h, v1.8h, v2.8h}, [%[s]], #48\n\t"
+                        "ushr  v0.8h, v0.8h, #6\n\t"
+                        "ushr  v1.8h, v1.8h, #6\n\t"
+                        "ushr  v2.8h, v2.8h, #6\n\t"
+                        "uxtl  v3.4s, v0.4h\n\t"
+                        "uxtl  v4.4s, v1.4h\n\t"
+                        "uxtl  v5.4s, v2.4h\n\t"
+                        "shl   v4.4s, v4.4s, #10\n\t"
+                        "shl   v5.4s, v5.4s, #20\n\t"
+                        "orr   v3.16b, v3.16b, v4.16b\n\t"
+                        "orr   v3.16b, v3.16b, v5.16b\n\t"
+                        "uxtl2 v6.4s, v0.8h\n\t"
+                        "uxtl2 v7.4s, v1.8h\n\t"
+                        "uxtl2 v4.4s, v2.8h\n\t"
+                        "shl   v7.4s, v7.4s, #10\n\t"
+                        "shl   v4.4s, v4.4s, #20\n\t"
+                        "orr   v6.16b, v6.16b, v7.16b\n\t"
+                        "orr   v6.16b, v6.16b, v4.16b\n\t"
+                        "stnp  q3, q6, [%[d]]\n\t"
+                        "add   %[d], %[d], #32\n\t"
+                        "subs  %w[n], %w[n], #1\n\t"
+                        "b.ne  1b"
+                        : [s] "+r"(sPtr), [d] "+r"(dPtr), [n] "+r"(cnt)
+                        :
+                        : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "cc", "memory");
+                    g = blk24 * 8u;
+                }
+            }
+            for (; g < words; ++g) {
+                const uint32_t i = g * 3u;
+                const uint32_t s0 = (i < samples) ? (uint32_t(wsrc[i]) >> 6) : 0u;
+                const uint32_t s1 = (i + 1u < samples) ? (uint32_t(wsrc[i + 1u]) >> 6) : 0u;
+                const uint32_t s2 = (i + 2u < samples) ? (uint32_t(wsrc[i + 2u]) >> 6) : 0u;
+                wdst[g] = (s0 & 0x3ffu) | ((s1 & 0x3ffu) << 10) | ((s2 & 0x3ffu) << 20);
+            }
+        } else {
+            for (uint32_t g = 0; g < words; ++g) {
+                const uint32_t i = g * 3u;
+                const uint32_t s0 = (i < samples) ? (uint32_t(in[i]) << 2) : 0u;
+                const uint32_t s1 = (i + 1u < samples) ? (uint32_t(in[i + 1u]) << 2) : 0u;
+                const uint32_t s2 = (i + 2u < samples) ? (uint32_t(in[i + 2u]) << 2) : 0u;
+                wdst[g] = (s0 & 0x3ffu) | ((s1 & 0x3ffu) << 10) | ((s2 & 0x3ffu) << 20);
+            }
+        }
+    } else if (p010 && wide) {
+        const uint32_t bytes = uint64_t(samples) * 2 < room ? samples * 2 : uint32_t(room);
+        memcpy(out, in, bytes);
+    } else if (p010) {
+        const uint16_t *wsrc = reinterpret_cast<const uint16_t *>(in);
+        const uint32_t n = samples < room ? samples : uint32_t(room);
+        uint32_t x = 0;
+        if (((uintptr_t(out) | uintptr_t(in)) & 15u) == 0u) {
+            const uint32_t blk32 = n / 32u;
+            if (blk32) {
+                const uint8_t *sPtr = in;
+                uint8_t *dPtr = out;
+                uint32_t cnt = blk32;
+                __asm__ volatile(
+                    "1:\n\t"
+                    "ldnp  q0, q1, [%[s]]\n\t"
+                    "ldnp  q2, q3, [%[s], #32]\n\t"
+                    "add   %[s], %[s], #64\n\t"
+                    "shrn  v0.8b, v0.8h, #8\n\t"
+                    "shrn2 v0.16b, v1.8h, #8\n\t"
+                    "shrn  v2.8b, v2.8h, #8\n\t"
+                    "shrn2 v2.16b, v3.8h, #8\n\t"
+                    "stnp  q0, q2, [%[d]]\n\t"
+                    "add   %[d], %[d], #32\n\t"
+                    "subs  %w[n], %w[n], #1\n\t"
+                    "b.ne  1b"
+                    : [s] "+r"(sPtr), [d] "+r"(dPtr), [n] "+r"(cnt)
+                    :
+                    : "v0", "v1", "v2", "v3", "cc", "memory");
+                x = blk32 * 32u;
+            }
+        }
+        for (; x < n; ++x) out[x] = uint8_t(wsrc[x] >> 8);
+    } else if (!wide) {
+        const uint32_t n = samples < room ? samples : uint32_t(room);
+        memcpy(out, in, n);
+    } else {
+        uint16_t *wdst = reinterpret_cast<uint16_t *>(out);
+        const uint32_t n = samples < room / 2 ? samples : uint32_t(room / 2);
+        for (uint32_t x = 0; x < n; ++x) wdst[x] = uint16_t(in[x]) << 8;
+    }
+}
+
+inline void unpackP420RowToP010(uint8_t *dstRow, const uint8_t *srcRow, uint32_t samples, uint64_t srcBpr) {
+    const uint32_t *wsrc = reinterpret_cast<const uint32_t *>(srcRow);
+    uint16_t *wdst = reinterpret_cast<uint16_t *>(dstRow);
+    const uint32_t maxW = uint32_t(srcBpr / 4u);
+    const uint32_t fullTriples = (samples / 3u) < maxW ? (samples / 3u) : maxW;
+    uint32_t g = 0;
+    for (; g < fullTriples; ++g) {
+        const uint32_t wv = wsrc[g];
+        const uint32_t x = g * 3u;
+        wdst[x + 0u] = uint16_t((wv & 0x3ffu) << 6);
+        wdst[x + 1u] = uint16_t(((wv >> 10) & 0x3ffu) << 6);
+        wdst[x + 2u] = uint16_t(((wv >> 20) & 0x3ffu) << 6);
+    }
+    for (uint32_t x = fullTriples * 3u; x < samples; ++x) {
+        const uint32_t idx = x / 3u;
+        const uint32_t wv = (idx < maxW) ? wsrc[idx] : 0u;
+        wdst[x] = uint16_t(((wv >> ((x % 3u) * 10u)) & 0x3ffu) << 6);
+    }
+}
+
+inline void unpackP420RowToNv12(uint8_t *dstRow, const uint8_t *srcRow, uint32_t samples, uint64_t srcBpr) {
+    const uint32_t *wsrc = reinterpret_cast<const uint32_t *>(srcRow);
+    const uint32_t maxW = uint32_t(srcBpr / 4u);
+    const uint32_t fullTriples = (samples / 3u) < maxW ? (samples / 3u) : maxW;
+    for (uint32_t g = 0; g < fullTriples; ++g) {
+        const uint32_t wv = wsrc[g];
+        const uint32_t x = g * 3u;
+        dstRow[x + 0u] = uint8_t((wv >> 2) & 0xffu);
+        dstRow[x + 1u] = uint8_t((wv >> 12) & 0xffu);
+        dstRow[x + 2u] = uint8_t((wv >> 22) & 0xffu);
+    }
+    for (uint32_t x = fullTriples * 3u; x < samples; ++x) {
+        const uint32_t idx = x / 3u;
+        const uint32_t wv = (idx < maxW) ? wsrc[idx] : 0u;
+        dstRow[x] = uint8_t(((wv >> ((x % 3u) * 10u)) & 0x3ffu) >> 2);
+    }
+}
+
+inline uint8_t clampU8(int32_t v) {
+    return uint8_t(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+void runBgraToNv12Stripe(const CopyJob &j, unsigned tid, unsigned total) {
+    const uint32_t pairs = j.h / 2u;
+    const uint32_t p0 = (pairs * tid) / total;
+    const uint32_t p1 = (pairs * (tid + 1u)) / total;
+    const uint32_t wEven = j.w & ~1u;
+    for (uint32_t py = p0; py < p1; ++py) {
+        const uint32_t y = py * 2u;
+        const uint8_t *s0 = j.luma + uint64_t(y) * j.captureStride;
+        const uint8_t *s1 = j.luma + uint64_t(y + 1u) * j.captureStride;
+        uint8_t *dy0 = j.dstY + uint64_t(y) * j.dstBpr0;
+        uint8_t *dy1 = j.dstY + uint64_t(y + 1u) * j.dstBpr0;
+        uint8_t *duv = j.dstUV + uint64_t(py) * j.dstBpr1;
+        for (uint32_t x = 0; x < wEven; x += 2u) {
+            const uint8_t *a0 = s0 + x * 4u, *a1 = a0 + 4u;
+            const uint8_t *b0 = s1 + x * 4u, *b1 = b0 + 4u;
+            // BT.709 limited range: Y = (47*R + 157*G + 16*B + 128)>>8 + 16
+            dy0[x + 0u] = clampU8(((47 * int32_t(a0[2]) + 157 * int32_t(a0[1]) + 16 * int32_t(a0[0]) + 128) >> 8) + 16);
+            dy0[x + 1u] = clampU8(((47 * int32_t(a1[2]) + 157 * int32_t(a1[1]) + 16 * int32_t(a1[0]) + 128) >> 8) + 16);
+            dy1[x + 0u] = clampU8(((47 * int32_t(b0[2]) + 157 * int32_t(b0[1]) + 16 * int32_t(b0[0]) + 128) >> 8) + 16);
+            dy1[x + 1u] = clampU8(((47 * int32_t(b1[2]) + 157 * int32_t(b1[1]) + 16 * int32_t(b1[0]) + 128) >> 8) + 16);
+            const int32_t r = (int32_t(a0[2]) + int32_t(a1[2]) + int32_t(b0[2]) + int32_t(b1[2]) + 2) >> 2;
+            const int32_t g = (int32_t(a0[1]) + int32_t(a1[1]) + int32_t(b0[1]) + int32_t(b1[1]) + 2) >> 2;
+            const int32_t b = (int32_t(a0[0]) + int32_t(a1[0]) + int32_t(b0[0]) + int32_t(b1[0]) + 2) >> 2;
+            duv[x + 0u] = clampU8(((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128);
+            duv[x + 1u] = clampU8(((112 * r - 102 * g - 10 * b + 128) >> 8) + 128);
+        }
+    }
+    if (!j.skipDstCvac && p1 > p0) {
+        dcacheCvacRange(j.dstY + uint64_t(p0 * 2u) * j.dstBpr0, size_t((p1 - p0) * 2u) * j.dstBpr0);
+        dcacheCvacRange(j.dstUV + uint64_t(p0) * j.dstBpr1, size_t(p1 - p0) * j.dstBpr1);
+    }
+}
+
+void runCopyStripe(const CopyJob &j, unsigned tid, unsigned total,
+                   uint64_t *outCivacNs = nullptr, uint64_t *outCopyNs = nullptr, uint64_t *outCvacNs = nullptr) {
+    if (j.mode == CopyJob::EncBgraToNv12) {
+        const uint64_t t0 = outCopyNs ? nowNs() : 0;
+        runBgraToNv12Stripe(j, tid, total);
+        if (outCivacNs) { *outCivacNs = 0; *outCopyNs = nowNs() - t0; *outCvacNs = 0; }
+        return;
+    }
+    const uint32_t y0 = (j.h * tid) / total;
+    const uint32_t y1 = (j.h * (tid + 1u)) / total;
+    const uint32_t cy0 = (j.cRows * tid) / total;
+    const uint32_t cy1 = (j.cRows * (tid + 1u)) / total;
+    const uint32_t cSrcStride = j.srcBpr1 ? j.srcBpr1 : j.captureStride;
+    uint64_t tCivac = 0, tCopy = 0, tCvac = 0;
+    const bool prof = (outCivacNs != nullptr);
+
+    if (y1 > y0) {
+        const uint8_t *srcY = j.luma + uint64_t(y0) * j.captureStride;
+        uint8_t *dstY = j.dstY + uint64_t(y0) * j.dstBpr0;
+        const size_t srcBytes = size_t(y1 - y0) * j.captureStride;
+        const size_t dstBytes = size_t(y1 - y0) * j.dstBpr0;
+        const uint64_t t0 = prof ? nowNs() : 0;
+        if (!j.srcCoherent) dcacheCivacRange(srcY, srcBytes);
+        const uint64_t t1 = prof ? nowNs() : 0;
+        if (j.mode == CopyJob::EncUnpackP420ToP010) {
+            for (uint32_t y = y0; y < y1; ++y)
+                unpackP420RowToP010(j.dstY + uint64_t(y) * j.dstBpr0,
+                                    j.luma + uint64_t(y) * j.captureStride, j.w, j.captureStride);
+        } else if (j.mode == CopyJob::EncUnpackP420ToNv12) {
+            for (uint32_t y = y0; y < y1; ++y)
+                unpackP420RowToNv12(j.dstY + uint64_t(y) * j.dstBpr0,
+                                    j.luma + uint64_t(y) * j.captureStride, j.w, j.captureStride);
+        } else if (j.fastMemcpy) {
+            memcpy(dstY, srcY, srcBytes);
+        } else {
+            const uint64_t roomY = j.dstRowBytes0 ? uint64_t(j.dstRowBytes0) : j.dstBpr0;
+            for (uint32_t y = y0; y < y1; ++y)
+                copyRowPixels(j.dstY + uint64_t(y) * j.dstBpr0,
+                              j.luma + uint64_t(y) * j.captureStride,
+                              j.w, roomY, j.p010, j.wide, j.packed10);
+        }
+        const uint64_t t2 = prof ? nowNs() : 0;
+        if (!j.skipDstCvac) {
+            if (j.dstRowBytes0 && j.dstRowBytes0 < j.dstBpr0) {
+                for (uint32_t y = y0; y < y1; ++y)
+                    dcacheCvacLines(j.dstY + uint64_t(y) * j.dstBpr0, j.dstRowBytes0);
+                __asm__ volatile("dsb sy" ::: "memory");
+            } else {
+                dcacheCvacRange(dstY, dstBytes);
+            }
+        }
+        const uint64_t t3 = prof ? nowNs() : 0;
+        if (prof) { tCivac += t1 - t0; tCopy += t2 - t1; tCvac += t3 - t2; }
+    }
+
+    if (cy1 > cy0) {
+        const uint8_t *srcUV = j.chroma + uint64_t(cy0) * cSrcStride;
+        uint8_t *dstUV = j.dstUV + uint64_t(cy0) * j.dstBpr1;
+        const size_t srcBytes = size_t(cy1 - cy0) * cSrcStride;
+        const size_t dstBytes = size_t(cy1 - cy0) * j.dstBpr1;
+        const uint64_t t0 = prof ? nowNs() : 0;
+        if (!j.srcCoherent) dcacheCivacRange(srcUV, srcBytes);
+        const uint64_t t1 = prof ? nowNs() : 0;
+        if (j.mode == CopyJob::EncUnpackP420ToP010) {
+            for (uint32_t y = cy0; y < cy1; ++y)
+                unpackP420RowToP010(j.dstUV + uint64_t(y) * j.dstBpr1,
+                                    j.chroma + uint64_t(y) * cSrcStride, j.w, cSrcStride);
+        } else if (j.mode == CopyJob::EncUnpackP420ToNv12) {
+            for (uint32_t y = cy0; y < cy1; ++y)
+                unpackP420RowToNv12(j.dstUV + uint64_t(y) * j.dstBpr1,
+                                    j.chroma + uint64_t(y) * cSrcStride, j.w, cSrcStride);
+        } else if (j.fastMemcpy) {
+            memcpy(dstUV, srcUV, srcBytes);
+        } else {
+            const uint64_t roomUV = j.dstRowBytes1 ? uint64_t(j.dstRowBytes1) : j.dstBpr1;
+            for (uint32_t y = cy0; y < cy1; ++y)
+                copyRowPixels(j.dstUV + uint64_t(y) * j.dstBpr1,
+                              j.chroma + uint64_t(y) * cSrcStride,
+                              j.w, roomUV, j.p010, j.wide, j.packed10);
+        }
+        const uint64_t t2 = prof ? nowNs() : 0;
+        if (!j.skipDstCvac) {
+            if (j.dstRowBytes1 && j.dstRowBytes1 < j.dstBpr1) {
+                for (uint32_t y = cy0; y < cy1; ++y)
+                    dcacheCvacLines(j.dstUV + uint64_t(y) * j.dstBpr1, j.dstRowBytes1);
+                __asm__ volatile("dsb sy" ::: "memory");
+            } else {
+                dcacheCvacRange(dstUV, dstBytes);
+            }
+        }
+        const uint64_t t3 = prof ? nowNs() : 0;
+        if (prof) { tCivac += t1 - t0; tCopy += t2 - t1; tCvac += t3 - t2; }
+    }
+    if (prof) {
+        *outCivacNs = tCivac;
+        *outCopyNs = tCopy;
+        *outCvacNs = tCvac;
+    }
+}
+
+struct CopyPool {
+    static constexpr unsigned kHelpers = 5u;
+    static constexpr unsigned kChunks = 24u;
+    static constexpr integer_t kWorkerPri = 86; // BASEPRI_KERNEL + 5 (< BASEPRI_VM=91): keeps continuous video copy on P-cores
+    IOLock *lock = nullptr;
+    IOLock *doneLock = nullptr;
+    bool ready = false;
+    uint32_t busy = 0;
+    uint32_t remaining = 0;
+    uint32_t nextChunk = 0;
+    uint64_t gen = 0;
+    CopyJob activeJob = {};
+
+    struct HelperArg { CopyPool *pool; unsigned tid; };
+    HelperArg helperArgs[kHelpers] = {};
+
+    unsigned runStealLoop(const CopyJob &job, uint64_t *outCivac = nullptr,
+                          uint64_t *outCopy = nullptr, uint64_t *outCvac = nullptr) {
+        uint64_t sCivac = 0, sCopy = 0, sCvac = 0;
+        unsigned done = 0;
+        for (;;) {
+            const unsigned c = __atomic_fetch_add(&nextChunk, 1u, __ATOMIC_ACQ_REL);
+            if (c >= kChunks) break;
+            ++done;
+            if (outCivac) {
+                uint64_t a = 0, b = 0, d = 0;
+                runCopyStripe(job, c, kChunks, &a, &b, &d);
+                sCivac += a; sCopy += b; sCvac += d;
+            } else {
+                runCopyStripe(job, c, kChunks);
+            }
+        }
+        if (outCivac) { *outCivac = sCivac; *outCopy = sCopy; *outCvac = sCvac; }
+        return done;
+    }
+
+    static void helperEntry(void *arg, wait_result_t) {
+        const HelperArg *ha = static_cast<const HelperArg *>(arg);
+        CopyPool *p = ha->pool;
+        const unsigned tid = ha->tid;
+        char name[20];
+        snprintf(name, sizeof name, "iris-avd-cp%u", tid);
+        thread_set_thread_name(current_thread(), name);
+
+        uint64_t seen = 0;
+        for (;;) {
+            IOLockLock(p->lock);
+            while (p->gen == seen)
+                IOLockSleep(p->lock, &p->gen, THREAD_UNINT);
+            seen = p->gen;
+            const CopyJob job = p->activeJob;
+            IOLockUnlock(p->lock);
+
+            (void)p->runStealLoop(job);
+
+            if (__atomic_sub_fetch(&p->remaining, 1u, __ATOMIC_ACQ_REL) == 0u) {
+                IOLockLock(p->doneLock);
+                IOLockWakeup(p->doneLock, &p->remaining, false);
+                IOLockUnlock(p->doneLock);
+            }
+        }
+    }
+
+    void init() {
+        if (ready) return;
+        lock = IOLockAlloc();
+        doneLock = IOLockAlloc();
+        if (!lock || !doneLock) return;
+        unsigned started = 0;
+        for (unsigned i = 0; i < kHelpers; ++i) {
+            helperArgs[i] = {this, i + 1u};
+            thread_t th = nullptr;
+            if (kernel_thread_start_priority(helperEntry, &helperArgs[i], kWorkerPri, &th) == KERN_SUCCESS) {
+                thread_deallocate(th);
+                ++started;
+            }
+        }
+        ready = (started == kHelpers);
+    }
+
+    void execute(const CopyJob &j, uint32_t fmt) {
+        if (!j.luma || !j.dstY || !j.w || !j.h) return;
+        if (j.mode == CopyJob::DecCopy && (!j.chroma || !j.dstUV)) return;
+        const uint64_t tStart = nowNs();
+        uint64_t tCivac = 0, tCopy = 0, tCvac = 0;
+        unsigned mainChunks = kChunks;
+        const uintptr_t lineMask = dcacheLineSize() - 1u;
+        const bool aligned = ((reinterpret_cast<uintptr_t>(j.luma) |
+                               reinterpret_cast<uintptr_t>(j.chroma) |
+                               reinterpret_cast<uintptr_t>(j.dstY) |
+                               reinterpret_cast<uintptr_t>(j.dstUV) |
+                               uintptr_t(j.captureStride) |
+                               uintptr_t(j.dstBpr0) |
+                               uintptr_t(j.dstBpr1)) & lineMask) == 0u;
+        if (!ready || uint64_t(j.w) * j.h < 921600ULL || !aligned ||
+            __atomic_exchange_n(&busy, 1u, __ATOMIC_ACQ_REL) != 0u) {
+            runCopyStripe(j, 0u, 1u, &tCivac, &tCopy, &tCvac);
+        } else {
+            __atomic_store_n(&nextChunk, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&remaining, kHelpers, __ATOMIC_RELEASE);
+            IOLockLock(lock);
+            activeJob = j;
+            ++gen;
+            IOLockUnlock(lock);
+            // Wake helpers after unlocking mutex to avoid thundering-herd lock contention
+            IOLockWakeup(lock, &gen, false);
+
+            mainChunks = runStealLoop(j, &tCivac, &tCopy, &tCvac);
+
+            if (__atomic_load_n(&remaining, __ATOMIC_ACQUIRE) != 0u) {
+                IOLockLock(doneLock);
+                while (__atomic_load_n(&remaining, __ATOMIC_ACQUIRE) != 0u)
+                    IOLockSleep(doneLock, &remaining, THREAD_UNINT);
+                IOLockUnlock(doneLock);
+            }
+            __atomic_store_n(&busy, 0u, __ATOMIC_RELEASE);
+        }
+        const uint64_t tTotal = nowNs() - tStart;
+        __atomic_store_n(&gCopyProf.lastFmt, fmt, __ATOMIC_RELAXED);
+        __atomic_store_n(&gCopyProf.lastTotalUs, uint32_t(tTotal / 1000ULL), __ATOMIC_RELAXED);
+        __atomic_store_n(&gCopyProf.lastCivacUs, uint32_t(tCivac / 1000ULL), __ATOMIC_RELAXED);
+        __atomic_store_n(&gCopyProf.lastCopyUs, uint32_t(tCopy / 1000ULL), __ATOMIC_RELAXED);
+        __atomic_store_n(&gCopyProf.lastCvacUs, uint32_t(tCvac / 1000ULL), __ATOMIC_RELAXED);
+        __atomic_store_n(&gCopyProf.lastMainChunks, mainChunks, __ATOMIC_RELAXED);
+        __atomic_store_n(&gCopyProf.lastAligned, aligned ? 1u : 0u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&gCopyProf.frames, 1ULL, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&gCopyProf.totalNs, tTotal, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&gCopyProf.civacNs, tCivac, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&gCopyProf.copyNs, tCopy, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&gCopyProf.cvacNs, tCvac, __ATOMIC_RELAXED);
+    }
+};
+
+CopyPool gCopyPool;
+
+// Decoupled async copy/pack (and Plan A proactive UBWC materialize) worker so Iris33 HW decode overlaps 100%.
+struct AsyncCopyItem {
+    CopyJob job = {};
+    uint32_t dstFmt = 0;
+    SurfaceMapRef *mapRef = nullptr;
+    void (*doneFn)(void *ctx, unsigned capIdx, uint32_t fn, bool ok) = nullptr;
+    void *doneCtx = nullptr;
+    unsigned capIdx = 0;
+    uint32_t frameNum = 0;
+    bool materializeUbwc = false;
+    uint64_t anchorPa = 0;
+};
+
+struct AsyncCopyQueue {
+    static constexpr unsigned kCap = 32u;
+    IOLock *lock = nullptr;
+    bool ready = false;
+    AsyncCopyItem ring[kCap] = {};
+    unsigned head = 0, tail = 0;
+
+    static void workerEntry(void *arg, wait_result_t) {
+        thread_set_thread_name(current_thread(), "iris-avd-acp");
+        AsyncCopyQueue *q = static_cast<AsyncCopyQueue *>(arg);
+        for (;;) {
+            IOLockLock(q->lock);
+            while (q->head == q->tail)
+                IOLockSleep(q->lock, &q->ring, THREAD_UNINT);
+            const AsyncCopyItem item = q->ring[q->tail++ % kCap];
+            IOLockUnlock(q->lock);
+
+            bool ok = true;
+            if (item.materializeUbwc) {
+                ok = irisVideoMaterializeByAnchor(item.anchorPa);
+            } else {
+                gCopyPool.execute(item.job, item.dstFmt);
+            }
+            if (item.mapRef) item.mapRef->release();
+            if (item.doneFn) item.doneFn(item.doneCtx, item.capIdx, item.frameNum, ok);
+        }
+    }
+
+    void init() {
+        if (ready) return;
+        lock = IOLockAlloc();
+        if (!lock) return;
+        thread_t th = nullptr;
+        if (kernel_thread_start_priority(workerEntry, this, CopyPool::kWorkerPri, &th) == KERN_SUCCESS) {
+            thread_deallocate(th);
+            ready = true;
+        }
+    }
+
+    bool push(const AsyncCopyItem &item) {
+        if (!ready || !lock) return false;
+        IOLockLock(lock);
+        if (head - tail >= kCap) {
+            IOLockUnlock(lock);
+            return false;
+        }
+        ring[head++ % kCap] = item;
+        IOLockWakeup(lock, &ring, false);
+        IOLockUnlock(lock);
+        return true;
+    }
+};
+
+AsyncCopyQueue gAsyncCopyQueue;
+
 // --- Shared IrisMedia event routing table ---------------------------------------------------
+constexpr unsigned kSinkRingSize = 128u;
 struct MediaSessionSink {
     unsigned device = ~0u;
     uint32_t v4l2 = 0;
     bool active = false;
     IOLock *lock = nullptr;
-    V4l2Event ring[64] = {};
+    V4l2Event ring[kSinkRingSize] = {};
     unsigned head = 0, tail = 0;
 };
 
@@ -475,7 +1430,7 @@ void unregisterSink(MediaSessionSink *s) {
     IOLockUnlock(gSinkTableLock);
 }
 
-void padMediaSink(void *context, const uint8_t *event, uint32_t size) {
+void irisMediaSink(void *context, const uint8_t *event, uint32_t size) {
     const unsigned device = unsigned(uintptr_t(context));
     if (size < 8) return;
     uint32_t kind = 0, session = 0;
@@ -494,7 +1449,7 @@ void padMediaSink(void *context, const uint8_t *event, uint32_t size) {
     for (MediaSessionSink *s : gSinkTable) {
         if (!s || !s->active || s->device != device || s->v4l2 != session) continue;
         IOLockLock(s->lock);
-        if (s->head - s->tail < 64) s->ring[s->head++ % 64] = e;
+        if (s->head - s->tail < kSinkRingSize) s->ring[s->head++ % kSinkRingSize] = e;
         IOLockUnlock(s->lock);
         IOLockWakeup(s->lock, &s->ring, false);
     }
@@ -506,7 +1461,7 @@ unsigned findDecoderDevice() {
     if (dev != ~0u) return dev;
     for (unsigned d = 0; d < iris_media_devices(); ++d) {
         if (!iris_media_is_up(d) || !strnstr(iris_media_card(d), "decoder", 33)) continue;
-        iris_media_set_sink(d, padMediaSink, reinterpret_cast<void *>(uintptr_t(d)));
+        iris_media_set_sink(d, irisMediaSink, reinterpret_cast<void *>(uintptr_t(d)));
         dev = d;
         break;
     }
@@ -518,7 +1473,7 @@ unsigned findEncoderDevice() {
     if (dev != ~0u) return dev;
     for (unsigned d = 0; d < iris_media_devices(); ++d) {
         if (!iris_media_is_up(d) || !strnstr(iris_media_card(d), "encoder", 33)) continue;
-        iris_media_set_sink(d, padMediaSink, reinterpret_cast<void *>(uintptr_t(d)));
+        iris_media_set_sink(d, irisMediaSink, reinterpret_cast<void *>(uintptr_t(d)));
         dev = d;
         break;
     }
@@ -528,42 +1483,71 @@ unsigned findEncoderDevice() {
 struct MappedBuf {
     uint64_t length = 0;
     IOBufferMemoryDescriptor *buffer = nullptr;
-    IOMemoryDescriptor *memory = nullptr;   // Direct IOSurface memory descriptor
+    IOMemoryDescriptor *memory = nullptr;   // Direct/external memory descriptor (owned when set)
+    SurfaceMapRef *pinnedMap = nullptr;     // Retained SurfaceMapRef (DirectLinear dec / ZeroCopy enc)
+    IOMemoryDescriptor *extComp = nullptr;  // Retained Video UBWC companion (ZeroCopy UBWC enc)
     uint8_t *bytes = nullptr;
     bool queued = false;
+    bool copyInFlight = false;
+    uint32_t pinnedIosid = 0;
+    uint32_t boundFrameNum = 0;
+    uint64_t boundAnchorPa = 0;
+    uint64_t boundCompId = 0;
+    uint64_t boundSeq = 0;
     uint64_t userToken = 0;
 };
 
 void unmapMappedBuf(MappedBuf &m) {
     if (m.buffer) { m.buffer->complete(); m.buffer->release(); }
     if (m.memory) { m.memory->complete(); m.memory->release(); }
+    if (m.pinnedMap) { m.pinnedMap->release(); }
+    if (m.extComp) { m.extComp->complete(); m.extComp->release(); }
     m = MappedBuf();
 }
 
-bool mapUserptrBuf(unsigned dev, uint32_t v4l2, uint32_t type, uint32_t index, MappedBuf &m) {
+bool mapUserptrBuf(unsigned dev, uint32_t v4l2, uint32_t type, uint32_t index, MappedBuf &m,
+                   bool cleanOnce = false, bool noKernelMap = false) {
     V4l2Buffer b = {};
     b.index = index; b.type = type; b.memory = MemoryUserPtr; b.length = 1;
     int r = iris_media_ioctl(dev, v4l2, IocQuerybuf, &b, sizeof b, sizeof b);
     if (r || !b.plane.length) { recordErr(10, r ? r : -1); return false; }
     m.length = b.plane.length;
     m.buffer = IOBufferMemoryDescriptor::inTaskWithOptions(
-        kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPageable),
+        noKernelMap ? nullptr : kernel_task,
+        IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPageable),
         m.length, 16384);
     if (!m.buffer || m.buffer->prepare() != kIOReturnSuccess) {
         OSSafeReleaseNULL(m.buffer);
         recordErr(11, int32_t(m.length));
         return false;
     }
-    m.bytes = static_cast<uint8_t *>(m.buffer->getBytesNoCopy());
+    m.bytes = noKernelMap ? nullptr : static_cast<uint8_t *>(m.buffer->getBytesNoCopy());
+    if (cleanOnce) {
+        if (m.bytes) {
+            memset(m.bytes, 0, m.length);
+            dcacheCivacRange(m.bytes, m.length);
+        } else {
+            // TASK_NULL pageable descriptors are zero-filled on wire by XNU VM; clean/invalidate once
+            // without consuming any kernel_map VA so DPU & A750 never see stale zero cache lines.
+            m.buffer->performOperation(kIOMemoryIncoherentIOFlush, 0, m.length);
+        }
+    }
     return true;
 }
 
 int queueMappedBuf(unsigned dev, uint32_t v4l2, V4l2Buffer &b, const MappedBuf &m) {
     b.memory = MemoryUserPtr;
     b.length = 1;
-    b.plane.m = uint64_t(uintptr_t(m.bytes));
+    b.plane.m = m.bytes ? uint64_t(uintptr_t(m.bytes))
+                        : uint64_t(uintptr_t(m.buffer ? static_cast<void *>(m.buffer)
+                                                      : (m.extComp ? static_cast<void *>(m.extComp)
+                                                                   : static_cast<void *>(m.memory))));
     b.plane.length = uint32_t(m.length);
-    return iris_media_qbuf(dev, v4l2, &b, m.buffer ? static_cast<IOMemoryDescriptor *>(m.buffer) : m.memory);
+    IOMemoryDescriptor *desc = m.extComp
+        ? m.extComp
+        : (m.pinnedMap ? m.pinnedMap->mem
+                       : (m.buffer ? static_cast<IOMemoryDescriptor *>(m.buffer) : m.memory));
+    return iris_media_qbuf(dev, v4l2, &b, desc);
 }
 
 // AV1 OBU scanner (matching VtHost.cpp)
@@ -1078,13 +2062,16 @@ uint32_t packH264ParamSets(const AvcSynthParams &p, uint8_t *out, uint32_t cap) 
 
 struct HevcSynthParams {
     bool valid = false;
+    bool rewriteSlices = false;
     uint32_t codedW = 0, codedH = 0, cropW = 0, cropH = 0;
     uint32_t chromaFmt = 1, sepPlane = 0, bdLuma = 0, bdChroma = 0;
     uint32_t log2MinCbM3 = 0, log2DiffMaxMinCb = 3;
     uint32_t log2MinTbM2 = 0, log2DiffMaxMinTb = 3;
     uint32_t maxTfInter = 1, maxTfIntra = 1;
     uint32_t amp = 0, sao = 1, pcm = 0, strongIntra = 1, tempMvp = 1;
-    uint32_t log2MaxPocM4 = 4; // standard 8-bit POC
+    uint32_t pcmBdLuma = 0, pcmBdChroma = 0, pcmLog2MinM3 = 0, pcmLog2Diff = 0, pcmLoopFilterDis = 0;
+    uint32_t log2MaxPocM4 = 12; // 16-bit POC for universal rewritten slice headers
+    uint32_t longTermPresent = 0;
     uint32_t ppsId = 0;
     uint32_t signDataHiding = 1, cabacInitPresent = 0;
     uint32_t l0DefaultM1 = 0, l1DefaultM1 = 0;
@@ -1094,88 +2081,39 @@ struct HevcSynthParams {
     int32_t cbQpOff = 0, crQpOff = 0;
     uint32_t weightedPred = 0, weightedBipred = 0;
     uint32_t tilesEn = 0, numTileCols = 1, numTileRows = 1;
+    bool tileUniform = true;
+    uint16_t tileColWidths[24] = {};
+    uint16_t tileRowHeights[24] = {};
     uint32_t wpp = 0, deblockCtrlPresent = 0, deblockOverride = 0;
     uint32_t sliceChromaQp = 0;
     uint32_t loopAcrossSlices = 1, loopAcrossTiles = 1;
+    uint32_t listsModPresent = 0;
     uint32_t log2ParallelMergeM2 = 0;
+    bool learnedEpValid = false;
+    uint32_t learnedEpLenM1 = 0;
+    int32_t learnedExtLen = -1; // -1 = no sh_ext, >=0 = H.265 §7.3.6.1 sh_ext byte length
 };
 
-// Solve HEVC IDR slice header flags (wpp, loopAcrossSlices, sliceChromaQp, deblockOverride)
-// against the exact CABAC byte offset slice0DataOff provided by AppleVideoDecoder.
-bool solveHevcIdrHeader(const uint8_t *rbsp, uint32_t rbspLen, uint32_t targetBytes,
-                        uint32_t firstVclType, int32_t sliceQpY, HevcSynthParams &p) {
-    if (!rbsp || !rbspLen || !targetBytes || targetBytes > rbspLen) return false;
-    const uint32_t targetBits = targetBytes * 8u;
-    const uint32_t loopChoices[2] = {p.loopAcrossSlices & 1u, (p.loopAcrossSlices & 1u) ^ 1u};
-    const uint32_t wppChoices[2] = {p.wpp & 1u, (p.wpp & 1u) ^ 1u};
-
-    for (uint32_t sc = 0; sc <= 1u; ++sc) {
-        for (uint32_t dov = 0; dov <= 1u; ++dov) {
-            for (unsigned li = 0; li < 2u; ++li) {
-                const uint32_t las = loopChoices[li];
-                for (unsigned wi = 0; wi < 2u; ++wi) {
-                    const uint32_t wpp = wppChoices[wi];
-                    BitReader br = {rbsp, rbspLen * 8u, 0, false};
-                    const uint32_t firstSlice = br.getBits(1u);
-                    if (firstSlice != 1u) continue;
-                    if (firstVclType >= 16u && firstVclType <= 23u) (void)br.getBits(1u); // no_output_of_prior_pics
-                    const uint32_t ppsId = br.getUE();
-                    const uint32_t st = br.getUE();
-                    if (br.err || ppsId >= 64u || st != 2u) continue;
-                    if (p.sao) { (void)br.getBits(2u); } // sao_luma, sao_chroma
-                    const int32_t qpDelta = br.getSE();
-                    if (br.err || qpDelta < -51 || qpDelta > 51) continue;
-                    const int32_t initQp = sliceQpY - 26 - qpDelta;
-                    if (initQp < -26 || initQp > 25) continue;
-                    if (sc) {
-                        const int32_t cbD = br.getSE();
-                        const int32_t crD = br.getSE();
-                        if (br.err || cbD < -12 || cbD > 12 || crD < -12 || crD > 12) continue;
-                    }
-                    if (dov) {
-                        const uint32_t ov = br.getBits(1u);
-                        if (ov) {
-                            const uint32_t dis = br.getBits(1u);
-                            if (!dis) {
-                                const int32_t bOff = br.getSE();
-                                const int32_t tOff = br.getSE();
-                                if (br.err || bOff < -6 || bOff > 6 || tOff < -6 || tOff > 6) continue;
-                            }
-                        }
-                    }
-                    if (las) { (void)br.getBits(1u); } // slice_loop_filter_across_slices_enabled_flag
-                    if (wpp || p.tilesEn) {
-                        const uint32_t numEp = br.getUE();
-                        if (br.err || numEp > 256u) continue;
-                        if (numEp > 0u) {
-                            const uint32_t lenM1 = br.getUE();
-                            if (br.err || lenM1 >= 32u) continue;
-                            const uint32_t skipBits = numEp * (lenM1 + 1u);
-                            if (br.pos + skipBits >= br.bitLen) continue;
-                            br.pos += skipBits;
-                        }
-                    }
-                    if (br.err) continue;
-                    // byte_alignment(): 1 bit equal to 1, followed by zero bits to next byte boundary
-                    if (br.getBits(1u) != 1u) continue;
-                    const uint32_t rem = (8u - (br.pos & 7u)) & 7u;
-                    if (rem && br.getBits(rem) != 0u) continue;
-                    if (!br.err && br.pos == targetBits) {
-                        p.ppsId = ppsId;
-                        p.initQpM26 = initQp;
-                        p.sliceChromaQp = sc;
-                        p.deblockOverride = dov;
-                        if (dov) p.deblockCtrlPresent = 1u;
-                        p.loopAcrossSlices = las;
-                        p.wpp = wpp;
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    return false;
+uint16_t rdU16(const uint8_t *p, uint32_t off) {
+    uint16_t v = 0;
+    memcpy(&v, p + off, 2);
+    return v;
 }
+
+uint32_t rdU32(const uint8_t *p, uint32_t off) {
+    uint32_t v = 0;
+    memcpy(&v, p + off, 4);
+    return v;
+}
+
+uint64_t rdU64(const uint8_t *p, uint32_t off) {
+    uint64_t v = 0;
+    memcpy(&v, p + off, 8);
+    return v;
+}
+
+void wrU32(uint8_t *p, uint32_t off, uint32_t v) { memcpy(p + off, &v, 4); }
+void wrU64(uint8_t *p, uint32_t off, uint64_t v) { memcpy(p + off, &v, 8); }
 
 void writeHevcPtl(BitWriter &bw, uint32_t profileIdc, uint32_t levelIdc) {
     bw.putBits(0u, 2);              // general_profile_space
@@ -1192,7 +2130,7 @@ void writeHevcPtl(BitWriter &bw, uint32_t profileIdc, uint32_t levelIdc) {
 }
 
 uint32_t packHevcPpsOnly(const HevcSynthParams &p, uint8_t *out, uint32_t cap) {
-    uint8_t rbsp[192] = {};
+    uint8_t rbsp[256] = {};
     BitWriter bw = {rbsp, sizeof rbsp, 0, false};
     bw.putUE(p.ppsId);
     bw.putUE(0u);               // sps_id
@@ -1217,9 +2155,17 @@ uint32_t packHevcPpsOnly(const HevcSynthParams &p, uint8_t *out, uint32_t cap) {
     bw.putBits(p.tilesEn & 1u, 1);
     bw.putBits(p.wpp & 1u, 1);
     if (p.tilesEn) {
-        bw.putUE(p.numTileCols > 0u ? p.numTileCols - 1u : 0u);
-        bw.putUE(p.numTileRows > 0u ? p.numTileRows - 1u : 0u);
-        bw.putBits(1u, 1);      // uniform_spacing_flag
+        const uint32_t tc = p.numTileCols > 0u ? (p.numTileCols <= 24u ? p.numTileCols : 24u) : 1u;
+        const uint32_t tr = p.numTileRows > 0u ? (p.numTileRows <= 24u ? p.numTileRows : 24u) : 1u;
+        bw.putUE(tc - 1u);
+        bw.putUE(tr - 1u);
+        bw.putBits(p.tileUniform ? 1u : 0u, 1);
+        if (!p.tileUniform) {
+            for (uint32_t i = 0; i + 1u < tc; ++i)
+                bw.putUE(p.tileColWidths[i] > 0u ? uint32_t(p.tileColWidths[i] - 1u) : 0u);
+            for (uint32_t i = 0; i + 1u < tr; ++i)
+                bw.putUE(p.tileRowHeights[i] > 0u ? uint32_t(p.tileRowHeights[i] - 1u) : 0u);
+        }
         bw.putBits(p.loopAcrossTiles & 1u, 1);
     }
     bw.putBits(p.loopAcrossSlices & 1u, 1);
@@ -1231,7 +2177,7 @@ uint32_t packHevcPpsOnly(const HevcSynthParams &p, uint8_t *out, uint32_t cap) {
         bw.putSE(0);            // pps_tc_offset_div2
     }
     bw.putBits(0u, 1);          // pps_scaling_list_data_present
-    bw.putBits(0u, 1);          // lists_modification_present
+    bw.putBits(p.listsModPresent & 1u, 1);
     bw.putUE(p.log2ParallelMergeM2);
     bw.putBits(0u, 1);          // slice_segment_header_extension_present
     bw.putBits(0u, 1);          // pps_extension_present
@@ -1241,7 +2187,7 @@ uint32_t packHevcPpsOnly(const HevcSynthParams &p, uint8_t *out, uint32_t cap) {
 }
 
 uint32_t packHevcParamSets(const HevcSynthParams &p, uint8_t *out, uint32_t cap) {
-    uint8_t rbsp[192] = {};
+    uint8_t rbsp[256] = {};
     uint32_t total = 0;
     const uint32_t profileIdc = (p.bdLuma > 0u) ? 2u : 1u; // Main10 or Main
     const uint32_t levelIdc = (p.codedW * p.codedH > 2097152u) ? 156u : 153u; // 5.2 or 5.1
@@ -1310,9 +2256,17 @@ uint32_t packHevcParamSets(const HevcSynthParams &p, uint8_t *out, uint32_t cap)
         bw.putBits(0u, 1);          // scaling_list_enabled
         bw.putBits(p.amp & 1u, 1);
         bw.putBits(p.sao & 1u, 1);
-        bw.putBits(0u, 1);          // pcm_enabled
-        bw.putUE(0u);               // num_short_term_ref_pic_sets
-        bw.putBits(0u, 1);          // long_term_ref_pics_present
+        bw.putBits(p.pcm & 1u, 1);
+        if (p.pcm) {
+            bw.putBits(p.pcmBdLuma & 0xfu, 4);
+            bw.putBits(p.pcmBdChroma & 0xfu, 4);
+            bw.putUE(p.pcmLog2MinM3);
+            bw.putUE(p.pcmLog2Diff);
+            bw.putBits(p.pcmLoopFilterDis & 1u, 1);
+        }
+        bw.putUE(0u);               // num_short_term_ref_pic_sets (always inline in rewritten slices)
+        bw.putBits(p.longTermPresent & 1u, 1);
+        if (p.longTermPresent) bw.putUE(0u); // num_long_term_ref_pics_sps
         bw.putBits(p.tempMvp & 1u, 1);
         bw.putBits(p.strongIntra & 1u, 1);
         bw.putBits(0u, 1);          // vui_parameters_present
@@ -1325,63 +2279,579 @@ uint32_t packHevcParamSets(const HevcSynthParams &p, uint8_t *out, uint32_t cap)
     }
 
     // 3. PPS (NAL type 34 -> 0x44 0x01)
-    {
-        memset(rbsp, 0, sizeof rbsp);
-        BitWriter bw = {rbsp, sizeof rbsp, 0, false};
-        bw.putUE(p.ppsId);
-        bw.putUE(0u);               // sps_id
-        bw.putBits(0u, 1);          // dependent_slice_segments_enabled
-        bw.putBits(0u, 1);          // output_flag_present
-        bw.putBits(0u, 3);          // num_extra_slice_header_bits
-        bw.putBits(p.signDataHiding & 1u, 1);
-        bw.putBits(p.cabacInitPresent & 1u, 1);
-        bw.putUE(p.l0DefaultM1);
-        bw.putUE(p.l1DefaultM1);
-        bw.putSE(p.initQpM26);
-        bw.putBits(p.constrainedIntra & 1u, 1); // constrained_intra_pred
-        bw.putBits(p.transformSkip & 1u, 1);    // transform_skip_enabled
-        bw.putBits(p.cuQpDeltaEn & 1u, 1);
-        if (p.cuQpDeltaEn) bw.putUE(p.diffCuQpDeltaDepth);
-        bw.putSE(p.cbQpOff);
-        bw.putSE(p.crQpOff);
-        bw.putBits(p.sliceChromaQp & 1u, 1); // pps_slice_chroma_qp_offsets_present
-        bw.putBits(p.weightedPred & 1u, 1);
-        bw.putBits(p.weightedBipred & 1u, 1);
-        bw.putBits(p.transquantBypass & 1u, 1); // transquant_bypass_enabled
-        bw.putBits(p.tilesEn & 1u, 1);
-        bw.putBits(p.wpp & 1u, 1);
-        if (p.tilesEn) {
-            bw.putUE(p.numTileCols > 0u ? p.numTileCols - 1u : 0u);
-            bw.putUE(p.numTileRows > 0u ? p.numTileRows - 1u : 0u);
-            bw.putBits(1u, 1);      // uniform_spacing_flag
-            bw.putBits(p.loopAcrossTiles & 1u, 1);
-        }
-        bw.putBits(p.loopAcrossSlices & 1u, 1);
-        bw.putBits(p.deblockCtrlPresent & 1u, 1);
-        if (p.deblockCtrlPresent) {
-            bw.putBits(p.deblockOverride & 1u, 1); // deblocking_filter_override_enabled
-            bw.putBits(0u, 1);      // pps_deblocking_filter_disabled
-            bw.putSE(0);            // pps_beta_offset_div2
-            bw.putSE(0);            // pps_tc_offset_div2
-        }
-        bw.putBits(0u, 1);          // pps_scaling_list_data_present
-        bw.putBits(0u, 1);          // lists_modification_present
-        bw.putUE(p.log2ParallelMergeM2);
-        bw.putBits(0u, 1);          // slice_segment_header_extension_present
-        bw.putBits(0u, 1);          // pps_extension_present
-        bw.finishRbsp();
-        const uint8_t hdr[2] = {0x44u, 0x01u};
-        const uint32_t n = emitAnnexBNal(out + total, cap - total, hdr, 2u, rbsp, bw.byteLen());
-        if (!n) return 0;
-        total += n;
-    }
+    const uint32_t ppsN = packHevcPpsOnly(p, out + total, cap - total);
+    if (!ppsN) return 0;
+    total += ppsN;
     return total;
+}
+
+static inline uint32_t ueBitLen(uint32_t v) {
+    const uint32_t codeNum = v + 1u;
+    uint32_t bits = 0;
+    for (uint32_t t = codeNum; t > 1u; t >>= 1) ++bits;
+    return bits * 2u + 1u;
+}
+
+static inline uint32_t ceilLog2U32(uint32_t n) {
+    if (n <= 1u) return 0u;
+    uint32_t bits = 0;
+    for (uint32_t v = n - 1u; v > 0u; v >>= 1) ++bits;
+    return bits;
+}
+
+struct HevcRpsEntry {
+    int32_t deltaPoc = 0;  // refPoc - currPoc (<0 negative, >0 positive)
+    uint8_t used = 0;      // 1 = StCurr, 0 = StFoll
+    uint8_t activeIdx = 0xffu; // index in db+0x15c[0..7] when used == 1
+};
+
+struct HevcLtEntry {
+    uint32_t pocLsb = 0;
+    uint8_t used = 0;
+    uint8_t activeIdx = 0xffu;
+};
+
+struct HevcRewriteScratch {
+    uint8_t origRbsp[512];
+    uint8_t newRbsp[512];
+    uint32_t epOffsets[256];
+    uint32_t tmpEp[256];
+};
+
+// Extract WPP/tile entry_point_offset_minus1[] from the tail of the original HEVC slice header RBSP.
+// Supports both standard headers and PPS slice_segment_header_extension_present_flag == 1 (e.g. Iris33
+// multi-tile HEVC encoder padding with ue(extLen) + extLen bytes before byte_alignment()).
+// Searches lenM1 descending (maxLenM1..minLenM1) and maximizes matched epBits across sh_ext=0/1 so
+// short suffix patterns (e.g. 0x18b ending in 01011) can never shadow the true multi-byte offset_len.
+static uint32_t extractHevcEntryPoints(const uint8_t *rbsp, uint32_t hdrRbspBytes,
+                                       const uint8_t *cabacRaw, uint32_t cabacRawBytes,
+                                       uint32_t maxEp, uint32_t expectedEp,
+                                       uint32_t *epOut, uint32_t *tmpEp, uint32_t epCap,
+                                       bool exactOnly = false,
+                                       uint32_t minEpStartBit = 8u,
+                                       uint32_t minLenM1 = 0u,
+                                       uint32_t maxLenM1 = 31u,
+                                       uint32_t minTileBytes = 1u,
+                                       int32_t reqExtLen = -2,
+                                       uint32_t *outLenM1 = nullptr,
+                                       int32_t *outExtLen = nullptr) {
+    if (!rbsp || hdrRbspBytes == 0u || !cabacRaw || cabacRawBytes == 0u || !epOut || !tmpEp) return 0u;
+    const uint8_t lastB = rbsp[hdrRbspBytes - 1u];
+    if (lastB == 0u) return 0u;
+    unsigned lsb = 0;
+    while (lsb < 8u && ((lastB >> lsb) & 1u) == 0u) ++lsb;
+    const uint32_t tailBit = (hdrRbspBytes - 1u) * 8u + (7u - lsb);
+    if (tailBit == 0u) return 0u;
+
+    if (maxEp > epCap) maxEp = epCap;
+    if (expectedEp > maxEp) expectedEp = 0u;
+    if (maxLenM1 > 31u) maxLenM1 = 31u;
+    if (minLenM1 > maxLenM1) return 0u;
+
+    auto tryCountAt = [&](uint32_t n, uint32_t endBit, uint32_t *dstEp,
+                          uint32_t &matchedLenM1, uint32_t &matchedBits) -> bool {
+        if (n == 0u || n > maxEp || n > 256u) return false;
+        const uint32_t nBits = ueBitLen(n);
+        for (int32_t lm = int32_t(maxLenM1); lm >= int32_t(minLenM1); --lm) {
+            const uint32_t lenM1 = uint32_t(lm);
+            const uint32_t epBits = nBits + ueBitLen(lenM1) + n * (lenM1 + 1u);
+            if (epBits + minEpStartBit > endBit) continue;
+            BitReader br = {rbsp, endBit, endBit - epBits, false};
+            if (br.getUE() != n || br.err) continue;
+            if (br.getUE() != lenM1 || br.err) continue;
+            uint64_t sum = 0;
+            bool ok = true;
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t v = br.getBits(lenM1 + 1u);
+                if (br.err || uint64_t(v) + 1ULL < minTileBytes) { ok = false; break; }
+                dstEp[i] = v;
+                sum += uint64_t(v) + 1ULL;
+                if (sum >= cabacRawBytes || cabacRaw[sum - 1u] == 0u) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok && !br.err && br.pos == endBit &&
+                (cabacRawBytes - sum) >= minTileBytes) {
+                matchedLenM1 = lenM1;
+                matchedBits = epBits;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto tryCount = [&](uint32_t n) -> bool {
+        bool found = false;
+        uint32_t bestBits = 0u, bestLenM1 = 0u;
+        int32_t bestExtLen = -1;
+        if (reqExtLen == -2 || reqExtLen == -1) {
+            uint32_t lm = 0u, bits = 0u;
+            if (tryCountAt(n, tailBit, tmpEp, lm, bits)) {
+                found = true;
+                bestBits = bits;
+                bestLenM1 = lm;
+                bestExtLen = -1;
+                memcpy(epOut, tmpEp, n * sizeof(uint32_t));
+            }
+        }
+        if (reqExtLen != -1) {
+            const uint32_t lo = (reqExtLen >= 0) ? uint32_t(reqExtLen) : 0u;
+            const uint32_t hi = (reqExtLen >= 0) ? uint32_t(reqExtLen) : 64u;
+            for (uint32_t extLen = lo; extLen <= hi; ++extLen) {
+                const uint32_t extBits = ueBitLen(extLen) + extLen * 8u;
+                if (extBits + minEpStartBit >= tailBit) break;
+                BitReader brExt = {rbsp, tailBit, tailBit - extBits, false};
+                if (brExt.getUE() == extLen && !brExt.err) {
+                    uint32_t lm = 0u, bits = 0u;
+                    if (tryCountAt(n, tailBit - extBits, tmpEp, lm, bits) &&
+                        (!found || bits > bestBits)) {
+                        found = true;
+                        bestBits = bits;
+                        bestLenM1 = lm;
+                        bestExtLen = int32_t(extLen);
+                        memcpy(epOut, tmpEp, n * sizeof(uint32_t));
+                    }
+                }
+            }
+        }
+        if (found) {
+            if (outLenM1) *outLenM1 = bestLenM1;
+            if (outExtLen) *outExtLen = bestExtLen;
+        }
+        return found;
+    };
+
+    if (expectedEp > 0u && tryCount(expectedEp)) return expectedEp;
+    if (exactOnly) return 0u;
+    for (uint32_t n = maxEp; n >= 1u; --n) {
+        if (n == expectedEp) continue;
+        if (tryCount(n)) return n;
+    }
+    return 0u;
+}
+
+static void writeHevcPredWeightTable(BitWriter &bw, const HevcSynthParams &p, const uint8_t *sl,
+                                     uint32_t sliceType, uint32_t numL0M1, uint32_t numL1M1) {
+    const uint32_t numW = rdU32(sl, 0x80u);
+    const uint32_t s84 = rdU32(sl, 0x84u);
+    const uint32_t lumaDenom = (s84 >> 3) & 7u;
+    const uint32_t chromaDenom = s84 & 7u;
+    const int32_t deltaChromaDenom = int32_t(chromaDenom) - int32_t(lumaDenom);
+    const int32_t lumaDef = 1 << lumaDenom;
+    const int32_t chromaDef = 1 << chromaDenom;
+    const int32_t halfRange = 1 << (7u + p.bdChroma); // 128 for 8-bit, 512 for 10-bit
+
+    uint8_t lumaFlag[2][16] = {};
+    uint8_t chromaFlag[2][16] = {};
+    int32_t lumaW[2][16] = {};
+    int32_t lumaO[2][16] = {};
+    int32_t chromaW[2][16][2] = {};
+    int32_t chromaO[2][16][2] = {};
+    const uint32_t capW = numW < 24u ? numW : 24u;
+    for (uint32_t j = 0; j < capW; ++j) {
+        const uint32_t w0 = rdU32(sl, 0x88u + j * 4u);
+        const uint32_t w1 = rdU32(sl, 0xe8u + j * 4u);
+        const uint32_t listIdx = (w0 >> 13) & 1u;
+        const uint32_t isChroma = (w0 >> 15) & 1u;
+        const uint32_t isCr = (w0 >> 14) & 1u;
+        const uint32_t refIdx = (w0 >> 9) & 0xfu;
+        const int32_t wt = sextBits(w0 & 0x1ffu, 9u);
+        const int32_t off = sextBits(w1 & 0xffffu, 16u);
+        if (!isChroma) {
+            lumaFlag[listIdx][refIdx] = 1u;
+            lumaW[listIdx][refIdx] = wt - lumaDef;
+            lumaO[listIdx][refIdx] = off;
+        } else {
+            chromaFlag[listIdx][refIdx] = 1u;
+            chromaW[listIdx][refIdx][isCr] = wt - chromaDef;
+            const int32_t pred = halfRange - ((halfRange * wt) >> chromaDenom);
+            chromaO[listIdx][refIdx][isCr] = off - pred;
+        }
+    }
+
+    bw.putUE(lumaDenom);
+    if (p.chromaFmt != 0u) bw.putSE(deltaChromaDenom);
+    const uint32_t n0 = numL0M1 + 1u;
+    for (uint32_t i = 0; i < n0; ++i) bw.putBits(lumaFlag[0][i], 1);
+    if (p.chromaFmt != 0u)
+        for (uint32_t i = 0; i < n0; ++i) bw.putBits(chromaFlag[0][i], 1);
+    for (uint32_t i = 0; i < n0; ++i) {
+        if (lumaFlag[0][i]) { bw.putSE(lumaW[0][i]); bw.putSE(lumaO[0][i]); }
+        if (p.chromaFmt != 0u && chromaFlag[0][i]) {
+            bw.putSE(chromaW[0][i][0]); bw.putSE(chromaO[0][i][0]);
+            bw.putSE(chromaW[0][i][1]); bw.putSE(chromaO[0][i][1]);
+        }
+    }
+    if (sliceType == 0u) {
+        const uint32_t n1 = numL1M1 + 1u;
+        for (uint32_t i = 0; i < n1; ++i) bw.putBits(lumaFlag[1][i], 1);
+        if (p.chromaFmt != 0u)
+            for (uint32_t i = 0; i < n1; ++i) bw.putBits(chromaFlag[1][i], 1);
+        for (uint32_t i = 0; i < n1; ++i) {
+            if (lumaFlag[1][i]) { bw.putSE(lumaW[1][i]); bw.putSE(lumaO[1][i]); }
+            if (p.chromaFmt != 0u && chromaFlag[1][i]) {
+                bw.putSE(chromaW[1][i][0]); bw.putSE(chromaO[1][i][0]);
+                bw.putSE(chromaW[1][i][1]); bw.putSE(chromaO[1][i][1]);
+            }
+        }
+    }
+}
+
+// Rewrite an HEVC VCL slice NALU header [2 .. hdrRawBytes) into a canonical H.265 §7.3.6.1 slice header
+// matching our synthesized SPS/PPS, preserving the raw CABAC payload [hdrRawBytes .. nalLen) verbatim.
+static uint32_t rewriteHevcSliceNal(HevcSynthParams &p, const uint8_t *nal, uint32_t nalLen,
+                                    uint32_t hdrRawBytes, const uint8_t *sl, bool isFirstSlice,
+                                    int32_t currPoc,
+                                    const HevcRpsEntry *negRps, uint32_t negCnt,
+                                    const HevcRpsEntry *posRps, uint32_t posCnt,
+                                    const HevcLtEntry *ltRps, uint32_t ltCnt,
+                                    uint32_t colRefIdx,
+                                    HevcRewriteScratch *sc,
+                                    uint8_t *dst, uint32_t dstCap, uint32_t *outEpCount = nullptr,
+                                    uint32_t *outHdrBytes = nullptr) {
+    if (!nal || nalLen <= 4u || !sl || !sc || !dst) return 0u;
+    const uint32_t nalType = (nal[0] >> 1) & 0x3fu;
+    const uint32_t s04 = rdU32(sl, 0x04u);
+    const uint32_t s148 = rdU32(sl, 0x148u);
+    const uint32_t s14c = rdU32(sl, 0x14cu);
+    const uint32_t s160 = rdU32(sl, 0x160u);
+
+    const uint32_t sliceType = (s04 >> 16) & 3u; // 0=B, 1=P, 2=I
+    if (sliceType > 2u) return 0u;
+
+    const bool hdrValidIn = (hdrRawBytes > 0u && 2u + hdrRawBytes < nalLen);
+    const uint32_t origRbspLen = hdrValidIn ? stripEpb(nal + 2u, hdrRawBytes, sc->origRbsp, sizeof sc->origRbsp) : 0u;
+    const uint32_t noOutputOfPrior = (nalType >= 16u && nalType <= 23u) ? ((nal[2] >> 6) & 1u) : 0u;
+
+    const uint32_t ctbSize = 1u << (p.log2MinCbM3 + 3u + p.log2DiffMaxMinCb);
+    const uint32_t picWInCtbs = (p.codedW + ctbSize - 1u) / ctbSize;
+    const uint32_t picHInCtbs = (p.codedH + ctbSize - 1u) / ctbSize;
+    const uint32_t picSizeInCtbs = picWInCtbs * picHInCtbs;
+
+    uint32_t epCount = 0u;
+    if (p.wpp || p.tilesEn) {
+        uint32_t maxEp = 256u;
+        uint32_t expEp = 0u;
+        if (p.wpp && !p.tilesEn) {
+            expEp = picHInCtbs > 0u ? (picHInCtbs - 1u) : 0u;
+            maxEp = expEp;
+        } else if (!p.wpp && p.tilesEn) {
+            expEp = (p.numTileCols * p.numTileRows > 0u) ? (p.numTileCols * p.numTileRows - 1u) : 0u;
+            maxEp = expEp;
+        } else {
+            expEp = (p.numTileCols * picHInCtbs > 0u) ? (p.numTileCols * picHInCtbs - 1u) : 0u;
+            maxEp = expEp;
+        }
+        const uint32_t minEpStart = (sliceType == 2u) ? 8u : 16u;
+        uint32_t foundLenM1 = 0u;
+        int32_t foundExtLen = -1;
+
+        auto scanCandHdr = [&](uint32_t minLm, uint32_t maxLm, uint32_t minTile, int32_t reqExt) -> bool {
+            if (expEp == 0u) return false;
+            const uint32_t maxScan = (nalLen - 3u < 256u) ? (nalLen - 3u) : 256u;
+            uint32_t candRbspLen = 0u;
+            unsigned zeros = 0u;
+            for (uint32_t candHdr = 1u; candHdr <= maxScan; ++candHdr) {
+                const uint8_t b = nal[2u + candHdr - 1u];
+                if (zeros >= 2u && b == 0x03u) {
+                    zeros = 0u;
+                    continue;
+                }
+                if (candRbspLen < sizeof(sc->origRbsp)) sc->origRbsp[candRbspLen++] = b;
+                zeros = (b == 0u) ? (zeros + 1u) : 0u;
+                if (candHdr < 6u) continue;
+                const uint32_t candCabacLen = nalLen - (2u + candHdr);
+                const uint32_t n = extractHevcEntryPoints(
+                    sc->origRbsp, candRbspLen, nal + 2u + candHdr, candCabacLen,
+                    expEp, expEp, sc->epOffsets, sc->tmpEp, 256u,
+                    /*exactOnly=*/true, minEpStart, minLm, maxLm, minTile, reqExt,
+                    &foundLenM1, &foundExtLen);
+                if (n == expEp) {
+                    hdrRawBytes = candHdr;
+                    epCount = n;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        bool matched = false;
+        // Tier 0: For streams with learned sh_ext>=0 (e.g. Iris33 multi-tile HEVC), match exact
+        // (lenM1, extLen) signature first so stale sliceDataOff can never false-match random CABAC bytes.
+        if (p.learnedEpValid && p.learnedExtLen >= 0 && expEp > 0u) {
+            if (hdrValidIn && origRbspLen > 0u) {
+                const uint32_t cabacOff = 2u + hdrRawBytes;
+                const uint32_t n = extractHevcEntryPoints(
+                    sc->origRbsp, origRbspLen, nal + cabacOff, nalLen - cabacOff,
+                    expEp, expEp, sc->epOffsets, sc->tmpEp, 256u,
+                    /*exactOnly=*/true, minEpStart, p.learnedEpLenM1, p.learnedEpLenM1,
+                    16u, p.learnedExtLen, &foundLenM1, &foundExtLen);
+                if (n == expEp) { epCount = n; matched = true; }
+            }
+            if (!matched) matched = scanCandHdr(p.learnedEpLenM1, p.learnedEpLenM1, 16u, p.learnedExtLen);
+            if (!matched) matched = scanCandHdr(p.learnedEpLenM1, p.learnedEpLenM1, 16u, -2);
+            if (!matched) matched = scanCandHdr(p.learnedEpLenM1, p.learnedEpLenM1, 1u, p.learnedExtLen);
+        }
+
+        // Tier 1: Exact hdrRawBytes, strict (lenM1>=7, minTile>=16)
+        if (!matched && hdrValidIn && origRbspLen > 0u) {
+            const uint32_t cabacOff = 2u + hdrRawBytes;
+            const uint32_t n = extractHevcEntryPoints(
+                sc->origRbsp, origRbspLen, nal + cabacOff, nalLen - cabacOff,
+                maxEp, expEp, sc->epOffsets, sc->tmpEp, 256u,
+                /*exactOnly=*/false, minEpStart, 7u, 31u, 16u, -2,
+                &foundLenM1, &foundExtLen);
+            if (n > 0u && (expEp == 0u || n == expEp)) { epCount = n; matched = true; }
+        }
+
+        // Tier 2: For non-sh_ext streams (or first frame), try exact hdrRawBytes with minTile=1
+        // before rescanning candHdr (handles black/tiny WPP rows cleanly in O(1)).
+        if (!matched && !(p.learnedEpValid && p.learnedExtLen >= 0) && hdrValidIn && origRbspLen > 0u) {
+            const uint32_t cabacOff = 2u + hdrRawBytes;
+            const int32_t extFilter = p.learnedEpValid ? -1 : -2;
+            const uint32_t n = extractHevcEntryPoints(
+                sc->origRbsp, origRbspLen, nal + cabacOff, nalLen - cabacOff,
+                maxEp, expEp, sc->epOffsets, sc->tmpEp, 256u,
+                /*exactOnly=*/false, minEpStart, 0u, 31u, 1u, extFilter,
+                &foundLenM1, &foundExtLen);
+            if (n > 0u && (expEp == 0u || n == expEp)) { epCount = n; matched = true; }
+        }
+
+        // Tier 3: Generic candHdr rescan fallback ONLY when hdrRawBytes was missing/invalid,
+        // OR when we already learned this stream emits entry points (learnedEpValid),
+        // OR for multi-tile streams (tilesEn && !wpp).
+        // Never rescan a valid hdrRawBytes on a WPP-only (tiles=1x1) stream where
+        // num_entry_point_offsets==0 is legal H.265, as scanning can falsely match CABAC bytes.
+        if (!matched && expEp > 0u && (!hdrValidIn || p.learnedEpValid || (p.tilesEn && !p.wpp))) {
+            matched = scanCandHdr(7u, 31u, 16u, -2);
+            if (!matched && (!hdrValidIn || p.learnedEpValid)) matched = scanCandHdr(0u, 31u, 1u, -2);
+        }
+
+        // Learn stream's (lenM1, extLen) signature on first exact match (e.g. IDR frame)
+        if (matched && !p.learnedEpValid && expEp > 0u && epCount == expEp) {
+            p.learnedEpValid = true;
+            p.learnedEpLenM1 = foundLenM1;
+            p.learnedExtLen = foundExtLen;
+        }
+    }
+    if (hdrRawBytes == 0u || 2u + hdrRawBytes >= nalLen) return 0u;
+    if (outEpCount) *outEpCount = epCount;
+    if (outHdrBytes) *outHdrBytes = hdrRawBytes;
+
+    memset(sc->newRbsp, 0, sizeof sc->newRbsp);
+    BitWriter bw = {sc->newRbsp, sizeof sc->newRbsp, 0, false};
+
+    bw.putBits(isFirstSlice ? 1u : 0u, 1);
+    if (nalType >= 16u && nalType <= 23u) bw.putBits(noOutputOfPrior, 1);
+    bw.putUE(p.ppsId);
+    if (!isFirstSlice) {
+        const uint32_t ctbX = s160 & 0xfffu;
+        const uint32_t ctbY = (s160 >> 12) & 0xfffu;
+        const uint32_t sliceAddr = ctbY * picWInCtbs + ctbX;
+        const uint32_t addrBits = ceilLog2U32(picSizeInCtbs);
+        if (addrBits > 0u) bw.putBits(sliceAddr, addrBits);
+    }
+    bw.putUE(sliceType);
+    if (p.sepPlane) bw.putBits(0u, 2);
+
+    uint32_t sliceTempMvp = 0u;
+    uint32_t numPicTotalCurr = 0u;
+    uint8_t listTemp0[16] = {};
+    uint8_t listTemp1[16] = {};
+
+    if (nalType != 19u && nalType != 20u) {
+        bw.putBits(uint32_t(currPoc) & ((1u << (p.log2MaxPocM4 + 4u)) - 1u), p.log2MaxPocM4 + 4u);
+        bw.putBits(0u, 1); // short_term_ref_pic_set_sps_flag = 0 (always inline)
+        bw.putUE(negCnt);
+        bw.putUE(posCnt);
+        int32_t prev = 0;
+        for (uint32_t i = 0; i < negCnt; ++i) {
+            const int32_t absD = -negRps[i].deltaPoc;
+            const uint32_t dm1 = (absD > prev) ? uint32_t(absD - prev - 1) : 0u;
+            bw.putUE(dm1);
+            bw.putBits(negRps[i].used & 1u, 1);
+            prev = absD;
+        }
+        prev = 0;
+        for (uint32_t i = 0; i < posCnt; ++i) {
+            const int32_t d = posRps[i].deltaPoc;
+            const uint32_t dm1 = (d > prev) ? uint32_t(d - prev - 1) : 0u;
+            bw.putUE(dm1);
+            bw.putBits(posRps[i].used & 1u, 1);
+            prev = d;
+        }
+        if (p.longTermPresent) {
+            bw.putUE(ltCnt);
+            for (uint32_t i = 0; i < ltCnt; ++i) {
+                bw.putBits(ltRps[i].pocLsb, p.log2MaxPocM4 + 4u);
+                bw.putBits(ltRps[i].used & 1u, 1);
+                bw.putBits(0u, 1); // delta_poc_msb_present_flag = 0
+            }
+        }
+        if (p.tempMvp) {
+            sliceTempMvp = (s04 >> 15) & 1u;
+            bw.putBits(sliceTempMvp, 1);
+        }
+
+        // Build H.265 §8.3.4 default RefPicListTemp0/1 active DPB index ordering
+        uint32_t n0 = 0, n1 = 0;
+        for (uint32_t i = 0; i < negCnt && n0 < 16u; ++i)
+            if (negRps[i].used) listTemp0[n0++] = negRps[i].activeIdx;
+        for (uint32_t i = 0; i < posCnt && n0 < 16u; ++i)
+            if (posRps[i].used) listTemp0[n0++] = posRps[i].activeIdx;
+        for (uint32_t i = 0; i < ltCnt && n0 < 16u; ++i)
+            if (ltRps[i].used) listTemp0[n0++] = ltRps[i].activeIdx;
+
+        for (uint32_t i = 0; i < posCnt && n1 < 16u; ++i)
+            if (posRps[i].used) listTemp1[n1++] = posRps[i].activeIdx;
+        for (uint32_t i = 0; i < negCnt && n1 < 16u; ++i)
+            if (negRps[i].used) listTemp1[n1++] = negRps[i].activeIdx;
+        for (uint32_t i = 0; i < ltCnt && n1 < 16u; ++i)
+            if (ltRps[i].used) listTemp1[n1++] = ltRps[i].activeIdx;
+        numPicTotalCurr = n0;
+    }
+
+    const uint32_t saoLuma = (s14c >> 7) & 1u;
+    const uint32_t saoChroma = (s14c >> 6) & 1u;
+    if (p.sao) {
+        bw.putBits(saoLuma, 1);
+        if (p.chromaFmt != 0u) bw.putBits(saoChroma, 1);
+    }
+
+    if (sliceType == 0u || sliceType == 1u) {
+        const uint32_t numL0M1 = (s04 >> 11) & 0xfu;
+        const uint32_t numL1M1 = (sliceType == 0u) ? ((s04 >> 7) & 0xfu) : 0u;
+        const uint32_t numL0 = numL0M1 + 1u;
+        const uint32_t numL1 = (sliceType == 0u) ? (numL1M1 + 1u) : 0u;
+
+        bw.putBits(1u, 1); // num_ref_idx_active_override_flag = 1
+        bw.putUE(numL0M1);
+        if (sliceType == 0u) bw.putUE(numL1M1);
+
+        if (p.listsModPresent && numPicTotalCurr > 1u) {
+            const uint32_t modBits = ceilLog2U32(numPicTotalCurr);
+            uint8_t wantL0[16] = {};
+            uint8_t wantL1[16] = {};
+            bool modL0 = false, modL1 = false;
+            for (uint32_t k = 0; k < numL0; ++k) {
+                wantL0[k] = uint8_t(rdU32(sl, 0x08u + k * 4u) & 0xfu);
+                if (wantL0[k] != listTemp0[k % numPicTotalCurr]) modL0 = true;
+            }
+            bw.putBits(modL0 ? 1u : 0u, 1);
+            if (modL0) {
+                for (uint32_t k = 0; k < numL0; ++k) {
+                    uint32_t idx = 0;
+                    for (uint32_t t = 0; t < numPicTotalCurr; ++t)
+                        if (listTemp0[t] == wantL0[k]) { idx = t; break; }
+                    bw.putBits(idx, modBits);
+                }
+            }
+            if (sliceType == 0u) {
+                for (uint32_t k = 0; k < numL1; ++k) {
+                    wantL1[k] = uint8_t(rdU32(sl, 0x08u + (numL0 + k) * 4u) & 0xfu);
+                    if (wantL1[k] != listTemp1[k % numPicTotalCurr]) modL1 = true;
+                }
+                bw.putBits(modL1 ? 1u : 0u, 1);
+                if (modL1) {
+                    for (uint32_t k = 0; k < numL1; ++k) {
+                        uint32_t idx = 0;
+                        for (uint32_t t = 0; t < numPicTotalCurr; ++t)
+                            if (listTemp1[t] == wantL1[k]) { idx = t; break; }
+                        bw.putBits(idx, modBits);
+                    }
+                }
+            }
+        }
+
+        if (sliceType == 0u) {
+            // AppleVideoDecoder 0x283c4 sets s04 bit 6 = (mvd_l1_zero_flag == 0).
+            const uint32_t mvdL1Zero = ((s04 >> 6) & 1u) ? 0u : 1u;
+            bw.putBits(mvdL1Zero, 1);
+        }
+        if (p.cabacInitPresent) {
+            bw.putBits((s04 >> 5) & 1u, 1);
+        }
+        if (sliceTempMvp) {
+            // AppleVideoDecoder 0x28368 sets s04 bit 4 = (collocated_from_l0_flag == 0).
+            const uint32_t colFromL0 = (sliceType == 0u) ? (((s04 >> 4) & 1u) ? 0u : 1u) : 1u;
+            if (sliceType == 0u) bw.putBits(colFromL0, 1);
+            const uint32_t maxColIdx = colFromL0 ? numL0M1 : numL1M1;
+            if (maxColIdx > 0u) {
+                bw.putUE(colRefIdx <= maxColIdx ? colRefIdx : 0u);
+            }
+        }
+        if ((p.weightedPred && sliceType == 1u) || (p.weightedBipred && sliceType == 0u)) {
+            writeHevcPredWeightTable(bw, p, sl, sliceType, numL0M1, numL1M1);
+        }
+        const uint32_t maxMerge = (s04 >> 1) & 7u;
+        const uint32_t fiveMinus = (maxMerge >= 1u && maxMerge <= 5u) ? (5u - maxMerge) : 0u;
+        bw.putUE(fiveMinus);
+    }
+
+    const int32_t sliceQpY = sextBits((s148 >> 10) & 0x7fu, 7u);
+    bw.putSE(sliceQpY - (26 + p.initQpM26));
+    if (p.sliceChromaQp) {
+        int32_t cbD = sextBits((s148 >> 5) & 0x1fu, 5u) - p.cbQpOff;
+        int32_t crD = sextBits(s148 & 0x1fu, 5u) - p.crQpOff;
+        if (cbD < -12) cbD = -12; else if (cbD > 12) cbD = 12;
+        if (crD < -12) crD = -12; else if (crD > 12) crD = 12;
+        bw.putSE(cbD);
+        bw.putSE(crD);
+    }
+    const uint32_t debDisabled = ((s14c >> 16) & 1u) ? 0u : 1u;
+    if (p.deblockOverride) {
+        bw.putBits(1u, 1); // deblocking_filter_override_flag = 1
+        bw.putBits(debDisabled, 1);
+        if (!debDisabled) {
+            int32_t betaD2 = sextBits((s14c >> 12) & 0xfu, 4u);
+            int32_t tcD2 = sextBits((s14c >> 8) & 0xfu, 4u);
+            if (betaD2 < -6) betaD2 = -6; else if (betaD2 > 6) betaD2 = 6;
+            if (tcD2 < -6) tcD2 = -6; else if (tcD2 > 6) tcD2 = 6;
+            bw.putSE(betaD2);
+            bw.putSE(tcD2);
+        }
+    }
+    if (p.loopAcrossSlices && (saoLuma || saoChroma || !debDisabled)) {
+        bw.putBits((s14c >> 17) & 1u, 1);
+    }
+    if (p.tilesEn || p.wpp) {
+        bw.putUE(epCount);
+        if (epCount > 0u) {
+            uint32_t maxV = 0u;
+            for (uint32_t i = 0; i < epCount; ++i)
+                if (sc->epOffsets[i] > maxV) maxV = sc->epOffsets[i];
+            uint32_t lenM1 = 0u;
+            while (lenM1 < 31u && uint64_t(maxV) >= (1ULL << (lenM1 + 1u))) ++lenM1;
+            bw.putUE(lenM1);
+            for (uint32_t i = 0; i < epCount; ++i)
+                bw.putBits(sc->epOffsets[i], lenM1 + 1u);
+        }
+    }
+    bw.finishRbsp(); // byte_alignment(): 1-bit + 0-pad -> final byte is always non-zero!
+    if (bw.overflow) return 0u;
+
+    const uint32_t hdrOutLen = emitAnnexBNal(dst, dstCap, nal, 2u, sc->newRbsp, bw.byteLen());
+    if (!hdrOutLen) return 0u;
+    const uint32_t cabacLen = nalLen - (2u + hdrRawBytes);
+    if (hdrOutLen + cabacLen > dstCap) return 0u;
+    // Because byte_alignment() guarantees the last header byte is non-zero, zero-run EPB state is 0 at boundary.
+    memcpy(dst + hdrOutLen, nal + 2u + hdrRawBytes, cabacLen);
+    return hdrOutLen + cabacLen;
 }
 
 void avdTrace(const char *fmt, ...);
 
+struct AvdIrisDec;
+static constexpr unsigned kMaxActiveDecSessions = 32u;
+IOLock *gDecSessLock = nullptr;
+AvdIrisDec *gActiveDecSessions[kMaxActiveDecSessions] = {};
+static void registerDecSession(AvdIrisDec *s);
+static void unregisterDecSession(AvdIrisDec *s);
+static void onVideoCpuReaderCb(uint64_t sessionId, uint32_t iosid);
+
 // ============================================================================
-// Native Qualcomm Iris Hardware Decoder Engine (for AppleAVDUserClient)
+// Native Qualcomm Iris33 Hardware Decoder Engine (for AppleAVDUserClient)
 // ============================================================================
 struct AvdIrisDec {
     using CompleteFn = void (*)(void *ctx, uint32_t frameNum, int32_t status);
@@ -1398,16 +2868,42 @@ struct AvdIrisDec {
     bool decodeOrder = false;
 
     MediaSessionSink sink;
+    enum class CapMode : uint8_t { None = 0, BounceAsync, DirectLinear, UbwcCompanion };
+
     bool outputStreaming = false, captureStreaming = false;
     bool captureFailed = false;
     bool drcPending = false;
     bool stopping = false, workerRunning = false;
+    bool captureFullRange = false;
+    bool hwConsumerDetected = false;
+    bool cpuReaderDetected = false;
+    bool upgradeInProgress = false;
+    bool forceUbwcNextCapture = false;
+    bool forceLinearNextCapture = false;
+    bool prependPsOnce = false;
+    uint8_t cachedPs[512] = {};
+    uint32_t cachedPsLen = 0;
+    CapMode capMode = CapMode::None;
+    uint64_t ubwcSessionId = 0;
+    uint64_t ubwcGen = 0;
+    uint64_t ubwcBindSeq = 0;
     uint64_t captureStartedAt = 0;
+    uint64_t upgradeWaitStartNs = 0;
+    uint32_t dispWidth = 0, dispHeight = 0;
+    uint32_t captureBufBytes = 0;
+    unsigned captureMinBufs = 6u;
+    uint32_t pendingCopies = 0;
+    SurfaceView firstView = {};
+    uint64_t firstAnchorPa = 0;
+    bool haveFirstSurface = false;
+    bool tileCanvasSession = false;
+    QcomIrisVideoUbwcInfo ubwcTemplate = {};
     thread_t worker = nullptr;
 
-    MappedBuf output[kOutputBuffers];
+    MappedBuf output[kDecOutputBuffers];
     MappedBuf capture[kMaxCaptureBuffers];
     unsigned captureCount = 0;
+    unsigned directNextVictim = 0;
 
     AvcSynthParams avcParams;
     AvcIdrCand avcCands[16] = {};
@@ -1415,6 +2911,18 @@ struct AvdIrisDec {
     uint8_t *avcIdrAnnexB = nullptr;
     uint32_t avcIdrAnnexBLen = 0;
     HevcSynthParams hevcParams;
+    struct HevcDpbSlot {
+        bool used = false;
+        bool isRef = false;
+        uint64_t keyA = 0;
+        uint64_t keyB = 0;
+        uint64_t colMvKey = 0;
+        int32_t poc = 0;
+    };
+    HevcDpbSlot hevcDpb[16] = {};
+    int32_t hevcLastPoc = 0;
+    int32_t hevcMaxPoc = 0;
+    bool hevcHavePoc = false;
     uint8_t av1SeqHdr[256] = {};
     uint32_t av1SeqHdrLen = 0;
     uint32_t av1SlotIosid[8] = {};
@@ -1427,13 +2935,19 @@ struct AvdIrisDec {
     uint32_t av1ForceScreenContent = 2;
     uint32_t av1ForceIntegerMv = 2;
     bool paramSetsSent = false;
+    bool unsupportedStream = false;
 
     struct FrameJob {
         uint32_t frameNum = 0;
         uint32_t targetIosid = 0;
+        uint64_t anchorPa = 0;
+        uint64_t dstYOff = 0;
+        uint64_t dstUVOff = 0;
         uint8_t *bytes = nullptr;
         uint32_t size = 0;
         uint32_t cap = 0;
+        bool isIdr = false;
+        bool hasTileOff = false;
     };
     FrameJob inQueue[64] = {};
     unsigned inHead = 0, inTail = 0;
@@ -1443,9 +2957,23 @@ struct AvdIrisDec {
         bool outputDone = false;
         uint32_t frameNum = 0;
         uint32_t targetIosid = 0;
+        uint64_t dstYOff = 0;
+        uint64_t dstUVOff = 0;
+        bool hasTileOff = false;
         uint64_t outDoneAt = 0;
     };
-    InFlight inFlight[32] = {};
+    InFlight inFlight[48] = {};
+
+    static bool surfaceIsCanvasMismatch(const SurfaceView &v, uint32_t decW, uint32_t decH) {
+        if (!v.id || !decW || !decH) return false;
+        if (v.plane[0].width > uint64_t(decW) + 64ULL || v.plane[0].height > uint64_t(decH) + 64ULL)
+            return true;
+        if (v.planes == 2u && v.plane[0].bytesPerRow > 0ULL && v.plane[1].offset > v.plane[0].offset) {
+            const uint64_t yScan = (v.plane[1].offset - v.plane[0].offset) / v.plane[0].bytesPerRow;
+            if (yScan > uint64_t(decH) + 128ULL) return true;
+        }
+        return false;
+    }
 
     int ioctl(uint32_t code, void *payload, uint32_t out, uint32_t in) {
         return iris_media_ioctl(sink.device, sink.v4l2, code, payload, out, in);
@@ -1467,6 +2995,8 @@ struct AvdIrisDec {
         width = w < 128u ? 128u : w;
         height = h < 128u ? 128u : h;
         onComplete = cb; completeCtx = ctx;
+        __atomic_store_n(&ubwcSessionId, __atomic_add_fetch(&gNextUbwcSessionId, 1ULL, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
+        registerDecSession(this);
 
         const uint32_t fourcc = fourccForAvdCodec(avdCodec);
         const unsigned dev = findDecoderDevice();
@@ -1495,16 +3025,20 @@ struct AvdIrisDec {
         r = ioctl(IocSFmt, &f, sizeof f, sizeof f);
         if (r) { recordErr(3, r); teardown(); return false; }
 
-        uint32_t ctrl[2] = {CidDecDisplayDelayEnable, 1};
+        uint32_t ctrl[2] = {CidSessionPriority, 0u};
+        (void)ioctl(IocSCtrl, ctrl, sizeof ctrl, sizeof ctrl);
+        ctrl[0] = CidDecDisplayDelayEnable;
+        ctrl[1] = 1u;
         decodeOrder = (ioctl(IocSCtrl, ctrl, sizeof ctrl, sizeof ctrl) == 0);
         ctrl[0] = CidDecDisplayDelay;
-        ctrl[1] = 0;
+        ctrl[1] = 0u;
         if (decodeOrder) decodeOrder = (ioctl(IocSCtrl, ctrl, sizeof ctrl, sizeof ctrl) == 0);
 
-        uint32_t req[5] = {kOutputBuffers, TypeOutputMplane, MemoryUserPtr, 0, 0};
+        uint32_t req[5] = {kDecOutputBuffers, TypeOutputMplane, MemoryUserPtr, 0, 0};
         r = ioctl(IocReqbufs, req, sizeof req, sizeof req);
         if (r || req[0] < 2u) { recordErr(4, r); teardown(); return false; }
-        for (unsigned i = 0; i < kOutputBuffers; ++i) {
+        const unsigned outCnt = req[0] < kDecOutputBuffers ? req[0] : kDecOutputBuffers;
+        for (unsigned i = 0; i < outCnt; ++i) {
             if (!mapUserptrBuf(sink.device, sink.v4l2, TypeOutputMplane, i, output[i])) {
                 teardown(); return false;
             }
@@ -1515,7 +3049,7 @@ struct AvdIrisDec {
         outputStreaming = true;
 
         workerRunning = true;
-        if (kernel_thread_start(workerEntry, this, &worker) != KERN_SUCCESS) {
+        if (kernel_thread_start_priority(workerEntry, this, CopyPool::kWorkerPri, &worker) != KERN_SUCCESS) {
             workerRunning = false;
             recordErr(6, -1);
             teardown();
@@ -1526,33 +3060,55 @@ struct AvdIrisDec {
         return true;
     }
 
-    bool enqueueFrame(uint32_t frameNum, uint32_t targetIosid, uint8_t *bytes, uint32_t size, uint32_t cap) {
+    void noteHwConsumer() {
+        __atomic_store_n(&hwConsumerDetected, true, __ATOMIC_RELEASE);
+    }
+
+    bool enqueueFrame(uint32_t frameNum, uint32_t targetIosid, uint8_t *bytes, uint32_t size, uint32_t cap,
+                      const SurfaceView *view = nullptr, uint64_t anchorPa = 0, bool isIdr = false,
+                      uint64_t dstYOff = 0, uint64_t dstUVOff = 0, bool hasTileOff = false) {
+        if (anchorPa && irisVideoHasHwConsumer(anchorPa)) {
+            noteHwConsumer();
+        }
         IOLockLock(sink.lock);
         if (stopping || (inHead - inTail) >= 64u) {
             IOLockUnlock(sink.lock);
             IOFree(bytes, cap);
             return false;
         }
-        inQueue[inHead++ % 64u] = {frameNum, targetIosid, bytes, size, cap};
+        if (!haveFirstSurface && view && view->id) {
+            firstView = *view;
+            firstAnchorPa = anchorPa;
+            haveFirstSurface = true;
+        } else if (!firstAnchorPa && anchorPa) {
+            firstAnchorPa = anchorPa;
+        }
+        if (hasTileOff) tileCanvasSession = true;
+        inQueue[inHead++ % 64u] = {frameNum, targetIosid, anchorPa, dstYOff, dstUVOff, bytes, size, cap, isIdr, hasTileOff};
         IOLockUnlock(sink.lock);
         IOLockWakeup(sink.lock, &sink.ring, false);
         return true;
     }
 
-    void trackInFlightLocked(uint32_t frameNum, uint32_t targetIosid) {
+    void trackInFlightLocked(uint32_t frameNum, uint32_t targetIosid,
+                             uint64_t dstYOff = 0, uint64_t dstUVOff = 0, bool hasTileOff = false) {
         for (InFlight &f : inFlight) {
             if (!f.used) {
-                f = {true, false, frameNum, targetIosid, 0};
+                f = {true, false, frameNum, targetIosid, dstYOff, dstUVOff, hasTileOff, 0};
                 return;
             }
         }
-        inFlight[0] = {true, false, frameNum, targetIosid, 0};
+        inFlight[0] = {true, false, frameNum, targetIosid, dstYOff, dstUVOff, hasTileOff, 0};
     }
 
-    bool popInFlightLocked(uint32_t frameNum, uint32_t &targetIosid) {
+    bool popInFlightLocked(uint32_t frameNum, uint32_t &targetIosid,
+                           uint64_t *outYOff = nullptr, uint64_t *outUVOff = nullptr, bool *outHasTileOff = nullptr) {
         for (InFlight &f : inFlight) {
             if (f.used && f.frameNum == frameNum) {
                 targetIosid = f.targetIosid;
+                if (outYOff) *outYOff = f.dstYOff;
+                if (outUVOff) *outUVOff = f.dstUVOff;
+                if (outHasTileOff) *outHasTileOff = f.hasTileOff;
                 f.used = false;
                 return true;
             }
@@ -1560,81 +3116,276 @@ struct AvdIrisDec {
         return false;
     }
 
-    void copyBounceToSurface(const MappedBuf &from, const SurfaceView &to) {
-        IOMemoryDescriptor *mem = IOMemoryDescriptor::withAddressRange(to.base, to.size, kIODirectionInOut, task);
-        if (!mem || mem->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(mem); recordErr(60, 0); return; }
-        IOMemoryMap *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
-        uint8_t *dst = map ? reinterpret_cast<uint8_t *>(map->getVirtualAddress()) : nullptr;
-        if (dst) {
-            const uint32_t w = captureWidth < to.plane[0].width ? captureWidth : uint32_t(to.plane[0].width);
-            const uint32_t h = captureHeight < to.plane[0].height ? captureHeight : uint32_t(to.plane[0].height);
-            const uint8_t *luma = from.bytes;
-            const uint8_t *chroma = from.bytes + uint64_t(captureStride) * captureHeight;
-            const bool wide = (to.format == cc("x420") || to.format == cc("xf20"));
-            const bool packed10 = (to.format == cc("p420") || to.format == cc("pf20"));
-            const bool p010 = captureP010;
-            auto copyRow = [&](uint8_t *out, const uint8_t *in, uint32_t samples, uint64_t room) {
-                if (packed10) {
-                    // Apple 'p420' (0x70343230): 3 x 10-bit samples packed into 32-bit LE word:
-                    // word = s0 | (s1 << 10) | (s2 << 20) (verified via CoreVideo BlackBlock 0x04010040 / 0x20080200).
-                    uint32_t *wdst = reinterpret_cast<uint32_t *>(out);
-                    const uint32_t maxWords = uint32_t(room / 4u);
-                    const uint32_t words = ((samples + 2u) / 3u) < maxWords ? ((samples + 2u) / 3u) : maxWords;
-                    if (p010) {
-                        const uint16_t *wsrc = reinterpret_cast<const uint16_t *>(in);
-                        for (uint32_t g = 0; g < words; ++g) {
-                            const uint32_t i = g * 3u;
-                            const uint32_t s0 = (i < samples) ? (uint32_t(wsrc[i]) >> 6) : 0u;
-                            const uint32_t s1 = (i + 1u < samples) ? (uint32_t(wsrc[i + 1u]) >> 6) : 0u;
-                            const uint32_t s2 = (i + 2u < samples) ? (uint32_t(wsrc[i + 2u]) >> 6) : 0u;
-                            wdst[g] = (s0 & 0x3ffu) | ((s1 & 0x3ffu) << 10) | ((s2 & 0x3ffu) << 20);
-                        }
-                    } else {
-                        for (uint32_t g = 0; g < words; ++g) {
-                            const uint32_t i = g * 3u;
-                            const uint32_t s0 = (i < samples) ? (uint32_t(in[i]) << 2) : 0u;
-                            const uint32_t s1 = (i + 1u < samples) ? (uint32_t(in[i + 1u]) << 2) : 0u;
-                            const uint32_t s2 = (i + 2u < samples) ? (uint32_t(in[i + 2u]) << 2) : 0u;
-                            wdst[g] = (s0 & 0x3ffu) | ((s1 & 0x3ffu) << 10) | ((s2 & 0x3ffu) << 20);
-                        }
-                    }
-                } else if (p010 && wide) {
-                    const uint32_t bytes = uint64_t(samples) * 2 < room ? samples * 2 : uint32_t(room);
-                    memcpy(out, in, bytes);
-                } else if (p010) {
-                    const uint16_t *wsrc = reinterpret_cast<const uint16_t *>(in);
-                    const uint32_t n = samples < room ? samples : uint32_t(room);
-                    for (uint32_t x = 0; x < n; ++x) out[x] = uint8_t(wsrc[x] >> 8);
-                } else if (!wide) {
-                    const uint32_t n = samples < room ? samples : uint32_t(room);
-                    memcpy(out, in, n);
-                } else {
-                    uint16_t *wdst = reinterpret_cast<uint16_t *>(out);
-                    const uint32_t n = samples < room / 2 ? samples : uint32_t(room / 2);
-                    for (uint32_t x = 0; x < n; ++x) wdst[x] = uint16_t(in[x]) << 8;
-                }
-            };
-            const uint32_t cRows = (h + 1u) / 2u < to.plane[1].height ? (h + 1u) / 2u : uint32_t(to.plane[1].height);
-            if (p010 && wide && to.plane[0].bytesPerRow == captureStride && to.plane[1].bytesPerRow == captureStride) {
-                memcpy(dst + to.plane[0].offset, luma, uint64_t(captureStride) * h);
-                memcpy(dst + to.plane[1].offset, chroma, uint64_t(captureStride) * cRows);
-            } else {
-                for (uint32_t y = 0; y < h; ++y)
-                    copyRow(dst + to.plane[0].offset + y * to.plane[0].bytesPerRow,
-                            luma + uint64_t(y) * captureStride, w, to.plane[0].bytesPerRow);
-                for (uint32_t y = 0; y < cRows; ++y)
-                    copyRow(dst + to.plane[1].offset + y * to.plane[1].bytesPerRow,
-                            chroma + uint64_t(y) * captureStride, w, to.plane[1].bytesPerRow);
-            }
-            // Flush CPU writes so non-coherent Adreno GPU / DPU consumers immediately see the decoded frame.
-            mem->performOperation(kIOMemoryIncoherentIOFlush, 0, to.size);
-        }
-        OSSafeReleaseNULL(map);
-        mem->complete();
-        mem->release();
+    bool anyInFlightLocked() const {
+        for (const InFlight &f : inFlight) if (f.used) return true;
+        return false;
     }
 
-    bool startCapture() {
+    void waitPendingCopiesLocked() {
+        while (pendingCopies > 0u)
+            IOLockSleep(sink.lock, &pendingCopies, THREAD_UNINT);
+    }
+
+    void buildBounceCopyJob(const MappedBuf &from, const SurfaceView &to, uint8_t *dst, CopyJob &job,
+                            uint64_t frameYOff = 0, uint64_t frameUVOff = 0, bool hasTileOff = false) const {
+        const uint32_t effDecW = dispWidth ? (dispWidth < captureWidth ? dispWidth : captureWidth) : captureWidth;
+        const uint32_t effDecH = dispHeight ? (dispHeight < captureHeight ? dispHeight : captureHeight) : captureHeight;
+        const bool subTile = hasTileOff || tileCanvasSession || surfaceIsCanvasMismatch(to, effDecW, effDecH);
+        const bool wide = (to.format == cc("x420") || to.format == cc("xf20"));
+        const bool packed10 = (to.format == cc("p420") || to.format == cc("pf20"));
+        const bool p010 = captureP010;
+        uint64_t yOff = to.plane[0].offset;
+        uint64_t uvOff = to.plane[1].offset;
+        uint32_t w = captureWidth < to.plane[0].width ? captureWidth : uint32_t(to.plane[0].width);
+        uint32_t h = captureHeight < to.plane[0].height ? captureHeight : uint32_t(to.plane[0].height);
+        uint32_t cRows = (h + 1u) / 2u < to.plane[1].height ? (h + 1u) / 2u : uint32_t(to.plane[1].height);
+        uint32_t rowBytes = 0;
+        bool fastMemcpy = false;
+
+        if (subTile && to.planes == 2u && to.plane[0].bytesPerRow > 0ULL && to.plane[1].bytesPerRow > 0ULL) {
+            if (hasTileOff && frameYOff >= to.plane[0].offset && frameYOff < to.plane[1].offset)
+                yOff = frameYOff;
+            if (hasTileOff && frameUVOff >= to.plane[1].offset && frameUVOff < to.size)
+                uvOff = frameUVOff;
+            const uint64_t yBpr = to.plane[0].bytesPerRow;
+            const uint64_t uvBpr = to.plane[1].bytesPerRow;
+            const uint64_t yCol = (yOff - to.plane[0].offset) % yBpr;
+            const uint64_t uvCol = (uvOff - to.plane[1].offset) % uvBpr;
+            const uint64_t yRoom = (yBpr > yCol) ? (yBpr - yCol) : 0ULL;
+            const uint64_t uvRoom = (uvBpr > uvCol) ? (uvBpr - uvCol) : 0ULL;
+            const uint64_t minRoom = yRoom < uvRoom ? yRoom : uvRoom;
+            const uint64_t maxW = packed10 ? ((minRoom / 4ULL) * 3ULL) : (wide ? (minRoom / 2ULL) : minRoom);
+            w = effDecW;
+            if (w > maxW) w = uint32_t(maxW);
+            rowBytes = packed10 ? (((w + 2u) / 3u) * 4u) : (wide ? (w * 2u) : w);
+            h = effDecH;
+            const uint64_t yLimit = (to.plane[1].offset <= to.size) ? to.plane[1].offset : to.size;
+            if (!rowBytes || yOff + rowBytes > yLimit) {
+                h = 0u;
+            } else {
+                const uint64_t maxYRows = 1ULL + (yLimit - yOff - rowBytes) / yBpr;
+                if (h > maxYRows) h = uint32_t(maxYRows);
+            }
+            cRows = (h + 1u) / 2u;
+            if (!rowBytes || uvOff + rowBytes > to.size) {
+                cRows = 0u;
+            } else {
+                const uint64_t maxUvRows = 1ULL + (to.size - uvOff - rowBytes) / uvBpr;
+                if (cRows > maxUvRows) cRows = uint32_t(maxUvRows);
+            }
+        } else {
+            fastMemcpy = (p010 && wide &&
+                          to.plane[0].bytesPerRow == captureStride &&
+                          to.plane[1].bytesPerRow == captureStride) ||
+                         (!p010 && !wide && !packed10 &&
+                          to.plane[0].bytesPerRow == captureStride &&
+                          to.plane[1].bytesPerRow == captureStride);
+        }
+        job = {};
+        job.mode = CopyJob::DecCopy;
+        job.luma = from.bytes;
+        job.chroma = from.bytes + uint64_t(captureStride) * captureHeight;
+        job.dstY = dst + yOff;
+        job.dstUV = dst + uvOff;
+        job.w = w;
+        job.h = h;
+        job.cRows = cRows;
+        job.captureStride = captureStride;
+        job.dstBpr0 = to.plane[0].bytesPerRow;
+        job.dstBpr1 = to.plane[1].bytesPerRow;
+        job.dstRowBytes0 = rowBytes;
+        job.dstRowBytes1 = rowBytes;
+        job.p010 = p010;
+        job.wide = wide;
+        job.packed10 = packed10;
+        job.fastMemcpy = fastMemcpy;
+        job.srcCoherent = irisCoherent();
+        job.skipDstCvac = false; // Keep dc cvac on client IOSurface for non-coherent DPU
+    }
+
+    static void onAsyncCopyDone(void *ctx, unsigned capIdx, uint32_t fn, bool ok) {
+        AvdIrisDec *self = static_cast<AvdIrisDec *>(ctx);
+        if (!self) return;
+        __atomic_fetch_add(&qcom_iris_apple_video_stats[6], 1, __ATOMIC_RELAXED);
+        if (self->onComplete) self->onComplete(self->completeCtx, fn, ok ? 0 : 0x13c);
+
+        bool doRequeue = false;
+        IOLockLock(self->sink.lock);
+        if (capIdx < self->captureCount) {
+            if (self->capMode == CapMode::UbwcCompanion) {
+                self->capture[capIdx].boundAnchorPa = 0ULL;
+                self->capture[capIdx].boundCompId = 0ULL;
+            }
+            doRequeue = (!self->stopping && !self->drcPending && !self->upgradeInProgress &&
+                         self->captureStreaming &&
+                         (self->capMode == CapMode::BounceAsync || self->capMode == CapMode::UbwcCompanion) &&
+                         !self->capture[capIdx].queued);
+            if (doRequeue) self->capture[capIdx].queued = true;
+            __atomic_store_n(&self->capture[capIdx].copyInFlight, false, __ATOMIC_RELEASE);
+        }
+        if (self->pendingCopies > 0u) --self->pendingCopies;
+        if (self->pendingCopies == 0u) IOLockWakeup(self->sink.lock, &self->pendingCopies, false);
+        IOLockUnlock(self->sink.lock);
+
+        if (doRequeue) {
+            V4l2Buffer b = {};
+            b.index = capIdx; b.type = TypeCaptureMplane;
+            const int r = queueMappedBuf(self->sink.device, self->sink.v4l2, b, self->capture[capIdx]);
+            if (r) {
+                recordErr(54, r);
+                IOLockLock(self->sink.lock);
+                if (capIdx < self->captureCount) self->capture[capIdx].queued = false;
+                IOLockUnlock(self->sink.lock);
+            }
+        }
+    }
+
+    bool surfaceMatchesDirect(const SurfaceView &v) const {
+        if (v.planes != 2u || v.plane[0].offset != 0ULL) return false;
+        const bool fmtOk = captureP010
+            ? (v.format == cc("x420") || v.format == cc("xf20"))
+            : (v.format == cc("420v") || v.format == cc("420f"));
+        if (!fmtOk) return false;
+        if (v.plane[0].bytesPerRow != captureStride || v.plane[1].bytesPerRow != captureStride) return false;
+        if (v.plane[1].offset != uint64_t(captureStride) * uint64_t(captureHeight)) return false;
+        return v.size >= captureBufBytes;
+    }
+
+    bool queueDirectCaptureForSurface(uint32_t iosid, uint32_t frameNum) {
+        if (capMode != CapMode::DirectLinear || !captureCount) return false;
+        SurfaceView view = {};
+        SurfaceMapRef *mapRef = nullptr;
+        bool useClient = (iosid != 0u && frameNum != 0xffffffffu && surfCache &&
+                          surfCache->lookupMapped(iosid, view, mapRef, false) &&
+                          surfaceMatchesDirect(view));
+        if (!useClient && mapRef) { mapRef->release(); mapRef = nullptr; }
+
+        // Pick a CAPTURE slot: prefer one previously pinned to the same iosid for 100% SMMU cache hit!
+        unsigned slot = captureCount;
+        if (useClient) {
+            for (unsigned i = 0; i < captureCount; ++i) {
+                if (!capture[i].queued && capture[i].pinnedIosid == iosid) { slot = i; break; }
+            }
+        }
+        if (slot == captureCount) {
+            for (unsigned k = 0; k < captureCount; ++k) {
+                const unsigned i = (directNextVictim + k) % captureCount;
+                if (!capture[i].queued && !capture[i].pinnedMap) {
+                    slot = i;
+                    directNextVictim = (i + 1u) % captureCount;
+                    break;
+                }
+            }
+        }
+        if (slot == captureCount) {
+            if (mapRef) mapRef->release();
+            return false;
+        }
+
+        MappedBuf &m = capture[slot];
+        if (useClient) {
+            // Release any bounce buffer if previously used on this slot
+            if (m.buffer) { m.buffer->complete(); m.buffer->release(); m.buffer = nullptr; }
+            if (m.pinnedMap) { m.pinnedMap->release(); m.pinnedMap = nullptr; }
+            m.pinnedMap = mapRef;
+            m.pinnedIosid = iosid;
+            m.boundFrameNum = frameNum;
+            m.bytes = mapRef->kva;
+            m.length = captureBufBytes;
+        } else {
+            if (m.pinnedMap) { m.pinnedMap->release(); m.pinnedMap = nullptr; }
+            m.pinnedIosid = 0u;
+            m.boundFrameNum = frameNum;
+            if (!m.buffer) {
+                if (!mapUserptrBuf(sink.device, sink.v4l2, TypeCaptureMplane, slot, m)) return false;
+            }
+        }
+
+        V4l2Buffer b = {};
+        b.index = slot;
+        b.type = TypeCaptureMplane;
+        const int r = queueMappedBuf(sink.device, sink.v4l2, b, m);
+        if (r) {
+            recordErr(55, r);
+            if (m.pinnedMap) { m.pinnedMap->release(); m.pinnedMap = nullptr; }
+            return false;
+        }
+        m.queued = true;
+        return true;
+    }
+
+    void releaseUbwcAnchor(uint64_t anchorPa) {
+        if (capMode != CapMode::UbwcCompanion || !anchorPa) return;
+        for (unsigned i = 0; i < captureCount; ++i) {
+            if (!__atomic_load_n(&capture[i].copyInFlight, __ATOMIC_ACQUIRE) &&
+                capture[i].boundAnchorPa == anchorPa) {
+                const uint64_t cid = capture[i].boundCompId;
+                capture[i].boundAnchorPa = 0ULL;
+                capture[i].boundCompId = 0ULL;
+                irisVideoReleaseUbwcSlot(anchorPa, cid);
+                if (!capture[i].queued && !drcPending && captureStreaming) {
+                    requeueCaptureSlot(i);
+                }
+            }
+        }
+    }
+
+    void ensureUbwcQueuedBudget() {
+        if (capMode != CapMode::UbwcCompanion || !captureStreaming || drcPending) return;
+        unsigned queuedN = 0;
+        for (unsigned i = 0; i < captureCount; ++i) if (capture[i].queued) ++queuedN;
+        const unsigned targetMin = captureMinBufs + 2u;
+        while (queuedN < targetMin) {
+            unsigned victim = captureCount;
+            for (unsigned i = 0; i < captureCount; ++i) {
+                if (!capture[i].queued && !__atomic_load_n(&capture[i].copyInFlight, __ATOMIC_ACQUIRE) &&
+                    capture[i].boundAnchorPa != 0ULL) {
+                    if (victim == captureCount || capture[i].boundSeq < capture[victim].boundSeq)
+                        victim = i;
+                }
+            }
+            if (victim == captureCount) break;
+            const uint64_t pa = capture[victim].boundAnchorPa;
+            const uint64_t cid = capture[victim].boundCompId;
+            capture[victim].boundAnchorPa = 0ULL;
+            capture[victim].boundCompId = 0ULL;
+            // Plan A: check PER-FRAME hwConsumed on the exact live slot (pa, cid), NEVER session-wide
+            // hwConsumerDetected or sticky anchor hwConsumer! When AVPlayer pre-rolls >captureCount
+            // frames ahead of display (e.g. 4K 240fps Lockscreen Aerial), unconsumed frames must be
+            // eagerly materialized into their client linear IOSurface BEFORE Iris33 overwrites compDesc,
+            // otherwise WindowServer/CARenderer later misses VIDQ and draws an all-zero green surface.
+            const bool slotConsumed = irisVideoSlotHwConsumed(pa, cid);
+            if (!slotConsumed && irisVideoMaterializerReady()) {
+                (void)irisVideoMaterializeByAnchor(pa);
+            }
+            irisVideoReleaseUbwcSlot(pa, cid);
+            requeueCaptureSlot(victim);
+            if (capture[victim].queued) ++queuedN;
+            else break;
+        }
+    }
+
+    void tearDownCapture() {
+        IOLockLock(sink.lock);
+        waitPendingCopiesLocked();
+        IOLockUnlock(sink.lock);
+        const uint64_t sid = __atomic_load_n(&ubwcSessionId, __ATOMIC_ACQUIRE);
+        if (capMode == CapMode::UbwcCompanion && sid) {
+            // Plan A: immediately clear HW-consumed entries, keep bounded orphans (<=16) for
+            // post-teardown / post-DRC CPU readback until materialized or LRU-evicted.
+            irisVideoDetachUbwcSession(sid, 16u);
+        }
+        if (captureStreaming) {
+            uint32_t type = TypeCaptureMplane;
+            (void)ioctl(IocStreamoff, &type, 4, 0);
+            captureStreaming = false;
+        }
+        for (unsigned i = 0; i < captureCount; ++i) unmapMappedBuf(capture[i]);
+        captureCount = 0;
+        capMode = CapMode::None;
+    }
+
+    bool startCapture(bool forceUbwc = false, bool forceLinear = false) {
         V4l2Format f = {};
         f.type = TypeCaptureMplane;
         int r = ioctl(IocGFmt, &f, sizeof f, sizeof f);
@@ -1642,16 +3393,212 @@ struct AvdIrisDec {
         captureWidth = f.width;
         captureHeight = f.height;
         captureStride = f.planes[0].bytesperline ? f.planes[0].bytesperline : f.width;
-        captureP010 = (f.pixelformat == 0x30313050u); // P010
+        captureP010 = (f.pixelformat == FourccP010 || f.pixelformat == FourccQc10c);
+        captureFullRange = (f.quantization == QuantizationFullRange);
+
+        uint32_t sel[16] = {TypeCaptureMplane, SelTgtCompose};
+        if (!ioctl(IocGSelection, sel, sizeof sel, sizeof sel) && sel[5] && sel[6]) {
+            dispWidth = sel[5];
+            dispHeight = sel[6];
+        } else {
+            dispWidth = width ? width : captureWidth;
+            dispHeight = height ? height : captureHeight;
+        }
 
         uint32_t ctrl[2] = {CidMinBuffersForCapture, 0};
-        unsigned reqCount = ioctl(IocGCtrl, ctrl, sizeof ctrl, sizeof ctrl) ? 6u : ctrl[1] + 2u;
-        if (reqCount > kMaxCaptureBuffers) reqCount = kMaxCaptureBuffers;
+        captureMinBufs = ioctl(IocGCtrl, ctrl, sizeof ctrl, sizeof ctrl) ? 6u : ctrl[1];
+        if (captureMinBufs < 4u) captureMinBufs = 4u;
+        if (captureMinBufs > 20u) captureMinBufs = 20u;
+
+        const int32_t ubwcMode = ubwcHooks() ? __atomic_load_n(&qcom_iris_apple_video_ubwc, __ATOMIC_RELAXED) : 0;
+        const bool cpuReader = __atomic_load_n(&cpuReaderDetected, __ATOMIC_ACQUIRE);
+        const bool matReady = irisVideoMaterializerReady();
+        const bool consumerReady = __atomic_load_n(&hwConsumerDetected, __ATOMIC_ACQUIRE) ||
+                                   (firstAnchorPa && irisVideoHasHwConsumer(firstAnchorPa));
+        const bool canvasMismatch = tileCanvasSession ||
+                                    (haveFirstSurface && surfaceIsCanvasMismatch(firstView, dispWidth, dispHeight));
+        // Plan A (ubwcMode==1): default to Frame-1 OPB=0 UBWC as soon as kernel A750 materializer
+        // is ready (0 process whitelists, 100% CPU-reader safe), unless this session already
+        // detected a CPU reader and downgraded to linear, or targets a larger tiled canvas
+        // (e.g. CMPhoto 512x512 HEIC tiles into a 2048x1536 linear '420f' IOSurface).
+        const bool tryUbwc = !canvasMismatch &&
+                             ((ubwcMode == 2) ||
+                              (ubwcMode == 1 && !forceLinear &&
+                               (forceUbwc || (!cpuReader && (matReady || consumerReady)))));
+
+        // --- Phase 2: Combined Mode (OPB=0) TP10C_UBWC / NV12_UBWC Companion Pool ---
+        if (tryUbwc && dispWidth * dispHeight >= 640u * 360u) {
+            // Assign a fresh globally unique session ID so DRC never aliases NativeMetal's compId LRU cache!
+            __atomic_store_n(&ubwcSessionId, __atomic_add_fetch(&gNextUbwcSessionId, 1ULL, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
+            V4l2Format uf = {};
+            uf.type = TypeCaptureMplane;
+            uf.width = dispWidth;
+            uf.height = dispHeight;
+            uf.pixelformat = captureP010 ? FourccQc10c : FourccQc08c;
+            uf.num_planes = 1;
+            const uint32_t uFmtEnum = captureP010 ? kQcomIrisVideoUbwcTp10 : kQcomIrisVideoUbwcNv12;
+            QcomIrisVideoUbwcInfo layout = {};
+            if (ioctl(IocSFmt, &uf, sizeof uf, sizeof uf) == 0 &&
+                uf.pixelformat == (captureP010 ? FourccQc10c : FourccQc08c) &&
+                computeVideoUbwcLayout(uFmtEnum, dispWidth, dispHeight, layout)) {
+                const bool is4K = (uint64_t(dispWidth) * dispHeight > 2097152ULL);
+                unsigned reqCnt = captureMinBufs + (is4K ? 12u : 14u);
+                const unsigned minUbwc = 24u;
+                const unsigned maxUbwc = is4K ? 26u : kDecUbwcCaptures;
+                if (reqCnt < minUbwc) reqCnt = minUbwc;
+                if (reqCnt > maxUbwc) reqCnt = maxUbwc;
+                if (reqCnt < captureMinBufs + 2u) reqCnt = captureMinBufs + 2u;
+                if (reqCnt > kDecUbwcCaptures) reqCnt = kDecUbwcCaptures;
+                uint32_t req[5] = {reqCnt, TypeCaptureMplane, MemoryUserPtr, 0, 0};
+                if (ioctl(IocReqbufs, req, sizeof req, sizeof req) == 0 && req[0] >= captureMinBufs) {
+                    captureCount = req[0] < kDecUbwcCaptures ? req[0] : kDecUbwcCaptures;
+                    bool ok = true;
+                    for (unsigned i = 0; i < captureCount; ++i) {
+                        if (!mapUserptrBuf(sink.device, sink.v4l2, TypeCaptureMplane, i, capture[i],
+                                           /*cleanOnce=*/true, /*noKernelMap=*/true) ||
+                            capture[i].length < layout.totalBytes) {
+                            ok = false;
+                            break;
+                        }
+                        V4l2Buffer b = {};
+                        b.index = i; b.type = TypeCaptureMplane;
+                        if (queueMappedBuf(sink.device, sink.v4l2, b, capture[i]) != 0) {
+                            ok = false;
+                            break;
+                        }
+                        capture[i].queued = true;
+                    }
+                    uint32_t type = TypeCaptureMplane;
+                    if (ok && ioctl(IocStreamon, &type, 4, 0) == 0) {
+                        captureWidth = uf.width;
+                        captureHeight = uf.height;
+                        captureStride = uf.planes[0].bytesperline;
+                        captureBufBytes = uint32_t(capture[0].length);
+                        ubwcTemplate = layout;
+                        ubwcTemplate.colorMatrix = 0u; // Let DPU/Metal read authoritative YCbCrMatrix from IOSurface
+                        ubwcTemplate.fullRange = captureFullRange ? 1u : 0u;
+                        ubwcTemplate.transfer = 0u;
+                        capMode = CapMode::UbwcCompanion;
+                        captureStreaming = true;
+                        captureFailed = false;
+                        captureStartedAt = mach_absolute_time();
+                        IOLog("[qcom-iris-avd] Iris33 capture UBWC OPB=0 %ux%u (%ux%u) %s sz=%u bufs=%u coh=%d\n",
+                              dispWidth, dispHeight, captureWidth, captureHeight,
+                              captureP010 ? "TP10C" : "NV12C", captureBufBytes, captureCount,
+                              irisCoherent() ? 1 : 0);
+                        return true;
+                    }
+                    for (unsigned j = 0; j < captureCount; ++j) unmapMappedBuf(capture[j]);
+                    captureCount = 0;
+                    uint32_t zeroReq[5] = {0, TypeCaptureMplane, MemoryUserPtr, 0, 0};
+                    (void)ioctl(IocReqbufs, zeroReq, sizeof zeroReq, sizeof zeroReq);
+                }
+            }
+            // Restore linear G_FMT before falling through to Phase 1
+            V4l2Format lf = {};
+            lf.type = TypeCaptureMplane;
+            lf.width = dispWidth;
+            lf.height = dispHeight;
+            lf.pixelformat = captureP010 ? FourccP010 : FourccNv12;
+            lf.num_planes = 1;
+            (void)ioctl(IocSFmt, &lf, sizeof lf, sizeof lf);
+            f = {};
+            f.type = TypeCaptureMplane;
+            (void)ioctl(IocGFmt, &f, sizeof f, sizeof f);
+            captureWidth = f.width;
+            captureHeight = f.height;
+            captureStride = f.planes[0].bytesperline ? f.planes[0].bytesperline : f.width;
+        }
+
+        // --- Phase 1A: Direct Zero-Copy Linear Capture into Client IOSurface (x420/xf20/420v/420f) ---
+        if (!canvasMismatch && (avdCodec == 1u || avdCodec == 2u) && decodeOrder && haveFirstSurface && firstView.planes == 2u &&
+            firstView.plane[0].offset == 0ULL &&
+            firstView.plane[0].bytesPerRow == firstView.plane[1].bytesPerRow) {
+            const bool fmtMatch = captureP010
+                ? (firstView.format == cc("x420") || firstView.format == cc("xf20"))
+                : (firstView.format == cc("420v") || firstView.format == cc("420f"));
+            const uint32_t strideAlign = captureP010 ? 256u : 128u;
+            const uint32_t minStride = captureP010 ? alignUpU32Local(dispWidth * 2u, 256u)
+                                                   : alignUpU32Local(dispWidth, 128u);
+            const uint64_t bpr = firstView.plane[0].bytesPerRow;
+            const uint64_t uvOff = firstView.plane[1].offset;
+            if (fmtMatch && bpr >= minStride && (bpr % strideAlign) == 0ULL &&
+                uvOff > 0ULL && (uvOff % bpr) == 0ULL) {
+                const uint32_t scan = uint32_t(uvOff / bpr);
+                const uint32_t minScan = alignUpU32Local(dispHeight, 32u);
+                if (scan >= minScan && (scan % 32u) == 0u) {
+                    V4l2Format df = {};
+                    df.type = TypeCaptureMplane;
+                    df.width = dispWidth;
+                    df.height = scan;
+                    df.pixelformat = captureP010 ? FourccP010 : FourccNv12;
+                    df.num_planes = 1;
+                    df.planes[0].bytesperline = uint32_t(bpr);
+                    if (ioctl(IocSFmt, &df, sizeof df, sizeof df) == 0 &&
+                        df.planes[0].bytesperline == uint32_t(bpr) &&
+                        df.height == scan &&
+                        firstView.size >= df.planes[0].sizeimage) {
+                        uint32_t req[5] = {kDecDirectCaptures, TypeCaptureMplane, MemoryUserPtr, 0, 0};
+                        if (ioctl(IocReqbufs, req, sizeof req, sizeof req) == 0 && req[0] >= captureMinBufs) {
+                            captureWidth = dispWidth;
+                            captureHeight = scan;
+                            captureStride = uint32_t(bpr);
+                            captureBufBytes = df.planes[0].sizeimage;
+                            captureCount = req[0] < kMaxCaptureBuffers ? req[0] : kMaxCaptureBuffers;
+                            capMode = CapMode::DirectLinear;
+                            directNextVictim = 0;
+
+                            // Queue CAPTURE slots for all already-in-flight frames before STREAMON.
+                            uint32_t initFns[48], initIos[48];
+                            unsigned initN = 0;
+                            IOLockLock(sink.lock);
+                            for (const InFlight &fl : inFlight) {
+                                if (fl.used && initN < 48u) {
+                                    initFns[initN] = fl.frameNum;
+                                    initIos[initN] = fl.targetIosid;
+                                    ++initN;
+                                }
+                            }
+                            IOLockUnlock(sink.lock);
+                            bool qOk = true;
+                            for (unsigned k = 0; k < initN; ++k) {
+                                if (!queueDirectCaptureForSurface(initIos[k], initFns[k])) { qOk = false; break; }
+                            }
+                            uint32_t type = TypeCaptureMplane;
+                            if (qOk && ioctl(IocStreamon, &type, 4, 0) == 0) {
+                                captureStreaming = true;
+                                captureFailed = false;
+                                captureStartedAt = mach_absolute_time();
+                                IOLog("[qcom-iris-avd] Iris33 capture DIRECT linear %ux%u stride=%u scan=%u %s slots=%u initQ=%u coh=%d\n",
+                                      dispWidth, dispHeight, captureStride, captureHeight,
+                                      captureP010 ? "P010" : "NV12", captureCount, initN, irisCoherent() ? 1 : 0);
+                                return true;
+                            }
+                            for (unsigned j = 0; j < captureCount; ++j) unmapMappedBuf(capture[j]);
+                            captureCount = 0;
+                            capMode = CapMode::None;
+                            uint32_t zeroReq[5] = {0, TypeCaptureMplane, MemoryUserPtr, 0, 0};
+                            (void)ioctl(IocReqbufs, zeroReq, sizeof zeroReq, sizeof zeroReq);
+                        }
+                    }
+                } else {
+                    avdTrace("AVD direct-skip fmt=0x%x bpr=%llu uvOff=%llu scan=%u minScan=%u",
+                             firstView.format, bpr, uvOff, scan, minScan);
+                }
+            }
+        }
+
+        // --- Phase 1B: Deep Bounce Pool + Async Decoupled CopyPool ---
+        const bool is4KBounce = (uint64_t(captureWidth) * captureHeight > 2097152ULL);
+        const unsigned maxBounce = is4KBounce ? 6u : 10u;
+        unsigned reqCount = captureMinBufs + (is4KBounce ? 2u : 4u);
+        if (!is4KBounce && reqCount < kDecBounceCaptures) reqCount = kDecBounceCaptures;
+        if (reqCount > maxBounce) reqCount = maxBounce;
+        if (reqCount < captureMinBufs) reqCount = captureMinBufs;
         uint32_t req[5] = {reqCount, TypeCaptureMplane, MemoryUserPtr, 0, 0};
         r = ioctl(IocReqbufs, req, sizeof req, sizeof req);
         if (r || !req[0]) { recordErr(51, r); captureFailed = true; return false; }
-        const unsigned maxCap = (captureWidth * captureHeight > 2097152u) ? 4u : kCaptureInFlight;
-        captureCount = req[0] < maxCap ? req[0] : maxCap;
+        captureCount = req[0] < 16u ? req[0] : 16u;
 
         for (unsigned i = 0; i < captureCount; ++i) {
             if (!mapUserptrBuf(sink.device, sink.v4l2, TypeCaptureMplane, i, capture[i])) {
@@ -1681,12 +3628,14 @@ struct AvdIrisDec {
             captureFailed = true;
             return false;
         }
+        captureBufBytes = uint32_t(capture[0].length);
+        capMode = CapMode::BounceAsync;
         captureStreaming = true;
         captureFailed = false;
         captureStartedAt = mach_absolute_time();
-        IOLog("[qcom-iris-avd] Iris capture %ux%u stride=%u %s bufs=%u decodeOrder=%d\n",
+        IOLog("[qcom-iris-avd] Iris33 capture BOUNCE-ASYNC %ux%u stride=%u %s bufs=%u decodeOrder=%d coh=%d\n",
               captureWidth, captureHeight, captureStride, captureP010 ? "P010" : "NV12",
-              captureCount, decodeOrder ? 1 : 0);
+              captureCount, decodeOrder ? 1 : 0, irisCoherent() ? 1 : 0);
         return true;
     }
 
@@ -1698,25 +3647,191 @@ struct AvdIrisDec {
         else capture[i].queued = true;
     }
 
-    void feedNextLocked() {
-        if (inHead == inTail) return;
-        unsigned idx = kOutputBuffers;
-        for (unsigned i = 0; i < kOutputBuffers; ++i)
-            if (!output[i].queued) { idx = i; break; }
-        if (idx == kOutputBuffers) return;
-        const FrameJob job = inQueue[inTail++ % 64u];
-        output[idx].queued = true;
-        trackInFlightLocked(job.frameNum, job.targetIosid);
+    void cacheParamSets(const uint8_t *ps, uint32_t len) {
+        if (!ps || !len || len > sizeof cachedPs) return;
+        IOLockLock(sink.lock);
+        memcpy(cachedPs, ps, len);
+        cachedPsLen = len;
+        IOLockUnlock(sink.lock);
+    }
+
+    // Reopen the Iris33 decoder session cleanly at an IDR boundary to toggle OPB=1 <-> OPB=0
+    // without violating HFI Gen2's rule against toggling HFI_PROP_OPB_ENABLE on a streaming OUTPUT port.
+    bool reopenSession(bool wantUbwc) {
+        const uint32_t fourcc = fourccForAvdCodec(avdCodec);
+        const unsigned dev = sink.device;
+        if (!fourcc || dev == ~0u) return false;
+
+        tearDownCapture();
+        if (outputStreaming) {
+            uint32_t type = TypeOutputMplane;
+            (void)ioctl(IocStreamoff, &type, 4, 0);
+            outputStreaming = false;
+        }
+        for (MappedBuf &m : output) unmapMappedBuf(m);
+        if (sink.active) {
+            unregisterSink(&sink);
+            iris_media_close(sink.device, sink.v4l2);
+            sink.active = false;
+        }
+        IOLockLock(sink.lock);
+        sink.head = sink.tail = 0;
         IOLockUnlock(sink.lock);
 
+        int r = iris_media_open(dev, &sink.v4l2);
+        if (r) { recordErr(72, r); return false; }
+        sink.active = true;
+        registerSink(&sink);
+
+        uint32_t sub[8] = {EventSourceChange, 0, 0, 0, 0, 0, 0, 0};
+        (void)ioctl(IocSubscribeEvent, sub, sizeof sub, 0);
+        sub[0] = EventEos;
+        (void)ioctl(IocSubscribeEvent, sub, sizeof sub, 0);
+
+        V4l2Format f = {};
+        f.type = TypeOutputMplane;
+        f.width = width;
+        f.height = height;
+        f.pixelformat = fourcc;
+        f.num_planes = 1;
+        f.planes[0].sizeimage = kDecOutputBytes;
+        r = ioctl(IocSFmt, &f, sizeof f, sizeof f);
+        if (r) { recordErr(73, r); return false; }
+
+        uint32_t ctrl[2] = {CidSessionPriority, 0u};
+        (void)ioctl(IocSCtrl, ctrl, sizeof ctrl, sizeof ctrl);
+        ctrl[0] = CidDecDisplayDelayEnable;
+        ctrl[1] = 1u;
+        decodeOrder = (ioctl(IocSCtrl, ctrl, sizeof ctrl, sizeof ctrl) == 0);
+        ctrl[0] = CidDecDisplayDelay;
+        ctrl[1] = 0u;
+        if (decodeOrder) decodeOrder = (ioctl(IocSCtrl, ctrl, sizeof ctrl, sizeof ctrl) == 0);
+
+        uint32_t req[5] = {kDecOutputBuffers, TypeOutputMplane, MemoryUserPtr, 0, 0};
+        r = ioctl(IocReqbufs, req, sizeof req, sizeof req);
+        if (r || req[0] < 2u) { recordErr(74, r); return false; }
+        const unsigned outCnt = req[0] < kDecOutputBuffers ? req[0] : kDecOutputBuffers;
+        for (unsigned i = 0; i < outCnt; ++i) {
+            if (!mapUserptrBuf(sink.device, sink.v4l2, TypeOutputMplane, i, output[i])) {
+                recordErr(75, -1); return false;
+            }
+        }
+        uint32_t type = TypeOutputMplane;
+        r = ioctl(IocStreamon, &type, 4, 0);
+        if (r) { recordErr(76, r); return false; }
+        outputStreaming = true;
+        forceUbwcNextCapture = wantUbwc;
+        forceLinearNextCapture = !wantUbwc;
+        prependPsOnce = true;
+        IOLog("[qcom-iris-avd] Reopened Iris33 session %u at IDR for clean %s (ps=%u)\n",
+              sink.v4l2, wantUbwc ? "OPB=0 UBWC upgrade" : "OPB=1 linear downgrade", cachedPsLen);
+        return true;
+    }
+
+    bool feedNextLocked(bool allowReopen = true) {
+        if (inHead == inTail) return false;
+        if (captureFailed) {
+            const FrameJob job = inQueue[inTail++ % 64u];
+            IOLockUnlock(sink.lock);
+            IOFree(job.bytes, job.cap);
+            if (onComplete) onComplete(completeCtx, job.frameNum, 0x13c);
+            IOLockLock(sink.lock);
+            return true;
+        }
+
+        // Seamless mid-stream OPB=1 <-> OPB=0 toggle at IDR via clean session reopen:
+        // - Upgrade OPB=1 -> OPB=0 if an early-boot session started before GPU published and saw HW consumer.
+        // - Downgrade OPB=0 -> OPB=1 if this session saw a CPU reader (AVAssetReader / CVPixelBufferLock).
+        if (!__atomic_load_n(&hwConsumerDetected, __ATOMIC_ACQUIRE) &&
+            firstAnchorPa && irisVideoHasHwConsumer(firstAnchorPa)) {
+            noteHwConsumer();
+        }
+        const FrameJob &peek = inQueue[inTail % 64u];
+        const int32_t uMode = ubwcHooks() ? __atomic_load_n(&qcom_iris_apple_video_ubwc, __ATOMIC_RELAXED) : 0;
+        const bool cpuR = __atomic_load_n(&cpuReaderDetected, __ATOMIC_ACQUIRE);
+        const bool matReady = irisVideoMaterializerReady();
+        const bool canvasMismatch = tileCanvasSession ||
+                                    (haveFirstSurface && surfaceIsCanvasMismatch(firstView, dispWidth, dispHeight));
+        const bool wantUpgrade = (!canvasMismatch && uMode == 1 && capMode != CapMode::UbwcCompanion && !cpuR &&
+                                  __atomic_load_n(&hwConsumerDetected, __ATOMIC_ACQUIRE));
+        // Once kernel A750 materializer is ready (~0.9ms overlapped on gAsyncCopyQueue with OPB=0 Iris33),
+        // staying in OPB=0 UBWC + proactiveMat beats OPB=1 linear (~400 vs ~300 fps) and avoids
+        // multi-GOP IDR reopen stalls; only downgrade to OPB=1 if !matReady.
+        const bool wantDowngrade = (uMode == 1 && capMode == CapMode::UbwcCompanion && cpuR && !matReady);
+        if (!drcPending && captureStreaming && (wantUpgrade || wantDowngrade) &&
+            peek.isIdr && dispWidth * dispHeight >= 640u * 360u &&
+            (avdCodec == 3u || cachedPsLen > 0u || (avdCodec == 4u && av1SeqHdrLen > 0u))) {
+            // Never tear down capture[] mid-DQBUF while caller still holds capture[e.index]!
+            if (!allowReopen) return false;
+            if (!upgradeInProgress) {
+                upgradeInProgress = true;
+                upgradeWaitStartNs = nowNs();
+            }
+            if (anyInFlightLocked()) {
+                if (nowNs() - upgradeWaitStartNs < 120000000ULL) return false; // let current GOP finish cleanly
+                upgradeInProgress = false; // timeout: don't stall, continue in current mode
+            } else {
+                waitPendingCopiesLocked();
+                IOLockUnlock(sink.lock);
+                const bool upOk = reopenSession(wantUpgrade);
+                IOLockLock(sink.lock);
+                upgradeInProgress = false;
+                if (!upOk) captureFailed = true;
+            }
+        }
+
+        unsigned idx = kDecOutputBuffers;
+        for (unsigned i = 0; i < kDecOutputBuffers; ++i)
+            if (output[i].buffer && !output[i].queued) { idx = i; break; }
+        if (idx == kDecOutputBuffers) return false;
+        const FrameJob job = inQueue[inTail++ % 64u];
+        const bool doPrependPs = prependPsOnce;
+        prependPsOnce = false;
+        uint8_t psLocal[512];
+        uint32_t psLocalLen = 0;
+        if (doPrependPs) {
+            if (cachedPsLen > 0u && cachedPsLen <= sizeof psLocal) {
+                memcpy(psLocal, cachedPs, cachedPsLen);
+                psLocalLen = cachedPsLen;
+            } else if (avdCodec == 4u && av1SeqHdrLen > 0u && av1SeqHdrLen <= sizeof psLocal) {
+                memcpy(psLocal, av1SeqHdr, av1SeqHdrLen);
+                psLocalLen = av1SeqHdrLen;
+            }
+        }
+        output[idx].queued = true;
+        trackInFlightLocked(job.frameNum, job.targetIosid, job.dstYOff, job.dstUVOff, job.hasTileOff);
+        IOLockUnlock(sink.lock);
+
+        // In UBWC companion mode, recycling anchorPa means consumer returned CVPixelBuffer to pool -> free its UBWC slot!
+        if (capMode == CapMode::UbwcCompanion) {
+            if (job.anchorPa) releaseUbwcAnchor(job.anchorPa);
+            ensureUbwcQueuedBudget();
+        } else if (capMode == CapMode::DirectLinear && captureStreaming) {
+            (void)queueDirectCaptureForSurface(job.targetIosid, job.frameNum);
+        }
+
         MappedBuf &out = output[idx];
-        const uint32_t sz = job.size < out.length ? job.size : uint32_t(out.length);
-        memcpy(out.bytes, job.bytes, sz);
+        uint32_t off = 0;
+        if (psLocalLen > 0u && psLocalLen < out.length) {
+            bool alreadyHasPs = false;
+            if (job.size >= 5u && job.bytes[0] == 0 && job.bytes[1] == 0 && job.bytes[2] == 0 && job.bytes[3] == 1) {
+                const uint8_t b0 = job.bytes[4];
+                if (avdCodec == 1u && (b0 & 0x1fu) == 7u) alreadyHasPs = true;
+                if (avdCodec == 2u && (((b0 >> 1) & 0x3fu) == 32u || ((b0 >> 1) & 0x3fu) == 33u)) alreadyHasPs = true;
+            }
+            if (!alreadyHasPs) {
+                memcpy(out.bytes, psLocal, psLocalLen);
+                off = psLocalLen;
+            }
+        }
+        const uint32_t avail = uint32_t(out.length) > off ? (uint32_t(out.length) - off) : 0u;
+        const uint32_t sz = job.size < avail ? job.size : avail;
+        memcpy(out.bytes + off, job.bytes, sz);
         IOFree(job.bytes, job.cap);
         V4l2Buffer b = {};
         b.index = idx; b.type = TypeOutputMplane;
         b.sec = int64_t(job.frameNum);
-        b.plane.bytesused = sz;
+        b.plane.bytesused = off + sz;
         const int r = queueMappedBuf(sink.device, sink.v4l2, b, out);
 
         IOLockLock(sink.lock);
@@ -1726,17 +3841,14 @@ struct AvdIrisDec {
             uint32_t dummy = 0;
             if (popInFlightLocked(job.frameNum, dummy)) {
                 IOLockUnlock(sink.lock);
-                if (onComplete) onComplete(completeCtx, job.frameNum, 0);
+                if (onComplete) onComplete(completeCtx, job.frameNum, 0x13c);
                 IOLockLock(sink.lock);
             }
         }
+        return true;
     }
 
     void flushStaleInFlightLocked() {
-        // Only complete with status=0 when capture is actively streaming (invisible AV1/VP9 alt-ref).
-        // Measure elapsed time from max(outDoneAt, captureStartedAt) so slow 4K capture buffer setup
-        // never prematurely evicts frame 1 before Iris emits its decoded picture.
-        // H.264/HEVC have no invisible alt-ref frames, so give them a generous 1500ms safety timeout.
         const uint64_t now = mach_absolute_time();
         uint64_t thresh = 0;
         const bool hasAltRef = (avdCodec == 3u || avdCodec == 4u);
@@ -1766,8 +3878,7 @@ struct AvdIrisDec {
             IOLockLock(sink.lock);
             for (;;) {
                 if (stopping || sink.head != sink.tail) break;
-                if (inHead != inTail) {
-                    feedNextLocked();
+                if (inHead != inTail && feedNextLocked()) {
                     continue;
                 }
                 flushStaleInFlightLocked();
@@ -1781,16 +3892,20 @@ struct AvdIrisDec {
                 IOLockWakeup(sink.lock, &workerRunning, false);
                 return;
             }
-            const V4l2Event e = sink.ring[sink.tail++ % 64u];
+            const V4l2Event e = sink.ring[sink.tail++ % kSinkRingSize];
             IOLockUnlock(sink.lock);
 
             if (e.kind == MediaEvtEvent && e.type == EventSourceChange) {
                 if (captureStreaming) {
                     drcPending = true;
                 } else {
-                    (void)startCapture();
+                    const bool wantUbwc = forceUbwcNextCapture;
+                    const bool wantLin = forceLinearNextCapture;
+                    forceUbwcNextCapture = false;
+                    forceLinearNextCapture = false;
+                    (void)startCapture(wantUbwc, wantLin);
                 }
-            } else if (e.kind == MediaEvtDqbuf && e.type == TypeOutputMplane && e.index < kOutputBuffers) {
+            } else if (e.kind == MediaEvtDqbuf && e.type == TypeOutputMplane && e.index < kDecOutputBuffers) {
                 IOLockLock(sink.lock);
                 output[e.index].queued = false;
                 const uint64_t now = mach_absolute_time();
@@ -1805,42 +3920,210 @@ struct AvdIrisDec {
             } else if (e.kind == MediaEvtDqbuf && e.type == TypeCaptureMplane && e.index < captureCount) {
                 capture[e.index].queued = false;
                 const uint32_t fn = uint32_t(e.sec);
+                const bool doDrc = ((e.flags & BufFlagLast) && drcPending);
                 uint32_t targetIosid = 0;
+                uint64_t frameYOff = 0, frameUVOff = 0;
+                bool frameHasTileOff = false;
                 IOLockLock(sink.lock);
-                const bool matched = popInFlightLocked(fn, targetIosid);
+                const bool matched = popInFlightLocked(fn, targetIosid, &frameYOff, &frameUVOff, &frameHasTileOff);
+                // Keep Iris33 pipeline fed before handling completed frame (never reopen mid-DQBUF!)
+                if (!doDrc) {
+                    while (inHead != inTail && feedNextLocked(/*allowReopen=*/false)) {}
+                }
                 IOLockUnlock(sink.lock);
 
+                bool asyncHandedOff = false;
+                bool okFrame = false;
+
                 if (fn == 0xffffffffu) {
-                    // Internal IDR re-seed after SPS refinement: discard output silently.
+                    // Internal IDR re-seed after SPS refinement: discard silently.
+                    if (capMode == CapMode::DirectLinear && capture[e.index].pinnedMap) {
+                        capture[e.index].pinnedMap->release();
+                        capture[e.index].pinnedMap = nullptr;
+                    }
                 } else if (e.bytesused && !(e.flags & BufFlagError) && matched && targetIosid) {
-                    if (capture[e.index].buffer)
-                        capture[e.index].buffer->performOperation(kIOMemoryIncoherentIOFlush, 0, e.bytesused);
-                    SurfaceView view = {};
-                    if (surfCache && surfCache->lookup(targetIosid, view, false)) {
-                        copyBounceToSurface(capture[e.index], view);
-                        __atomic_fetch_add(&qcom_iris_apple_video_stats[6], 1, __ATOMIC_RELAXED);
-                    } else {
-                        avdTrace("AVD cap-miss c=%u fn=%u ios=%u", avdCodec, fn, targetIosid);
+                    if (capMode == CapMode::UbwcCompanion) {
+                        SurfaceView view = {};
+                        SurfaceMapRef *mapRef = nullptr;
+                        if (surfCache && surfCache->lookupMapped(targetIosid, view, mapRef, false) && mapRef->pa0) {
+                            const uint64_t anchorPa = mapRef->pa0;
+                            // Unbind any older companion previously attached to this same anchorPa (wait if materializing)
+                            for (unsigned k = 0; k < captureCount; ++k) {
+                                if (k != e.index && !__atomic_load_n(&capture[k].copyInFlight, __ATOMIC_ACQUIRE) &&
+                                    capture[k].boundAnchorPa == anchorPa) {
+                                    const uint64_t oldCid = capture[k].boundCompId;
+                                    capture[k].boundAnchorPa = 0ULL;
+                                    capture[k].boundCompId = 0ULL;
+                                    irisVideoReleaseUbwcSlot(anchorPa, oldCid);
+                                    if (!capture[k].queued && !doDrc) requeueCaptureSlot(k);
+                                }
+                            }
+                            const uint64_t sid = __atomic_load_n(&ubwcSessionId, __ATOMIC_ACQUIRE);
+                            QcomIrisVideoUbwcInfo info = ubwcTemplate;
+                            info.compId = (sid << 8) | uint64_t(e.index + 1u);
+                            info.gen = ++ubwcGen;
+                            if (view.format == cc("420f") || view.format == cc("xf20") || view.format == cc("pf20"))
+                                info.fullRange = 1u;
+
+                            QcomIrisVideoLinearTarget tgt = {};
+                            const bool hasLinearTgt = (mapRef->mem != nullptr && view.planes == 2u &&
+                                (view.format == cc("420v") || view.format == cc("420f") ||
+                                 view.format == cc("x420") || view.format == cc("xf20") ||
+                                 view.format == cc("p420") || view.format == cc("pf20")));
+                            if (hasLinearTgt) {
+                                tgt.iosid = targetIosid;
+                                tgt.dstFormat = view.format;
+                                tgt.dstWidth = uint32_t(view.plane[0].width);
+                                tgt.dstHeight = uint32_t(view.plane[0].height);
+                                tgt.dstYOff = uint32_t(view.plane[0].offset);
+                                tgt.dstYBpr = uint32_t(view.plane[0].bytesPerRow);
+                                tgt.dstUVOff = uint32_t(view.plane[1].offset);
+                                tgt.dstUVBpr = uint32_t(view.plane[1].bytesPerRow);
+                                tgt.dstSize = uint32_t(view.size);
+                            }
+
+                            const bool noted = hasLinearTgt
+                                ? irisVideoNoteUbwcEx(anchorPa, sid, capture[e.index].buffer, &info, mapRef->mem, &tgt)
+                                : irisVideoNoteUbwc(anchorPa, sid, capture[e.index].buffer, &info);
+                            if (noted) {
+                                capture[e.index].boundAnchorPa = anchorPa;
+                                capture[e.index].boundCompId = info.compId;
+                                capture[e.index].boundSeq = ++ubwcBindSeq;
+                                __atomic_fetch_add(&qcom_iris_apple_video_ext_stats[0], 1u, __ATOMIC_RELAXED);
+                                // Plan A single-IDR CPU throughput: once this session detected a CPU reader in
+                                // ubwcMode==1, proactively pipeline A750 materialization on gAsyncCopyQueue so
+                                // Iris33 HW decode overlaps 100% and IOSurfaceLock becomes an instant 0 us no-op!
+                                const bool proactiveMat = (hasLinearTgt && !doDrc && gAsyncCopyQueue.ready &&
+                                    __atomic_load_n(&qcom_iris_apple_video_ubwc, __ATOMIC_RELAXED) == 1 &&
+                                    __atomic_load_n(&cpuReaderDetected, __ATOMIC_ACQUIRE) &&
+                                    irisVideoMaterializerReady());
+                                if (proactiveMat) {
+                                    IOLockLock(sink.lock);
+                                    __atomic_store_n(&capture[e.index].copyInFlight, true, __ATOMIC_RELEASE);
+                                    ++pendingCopies;
+                                    IOLockUnlock(sink.lock);
+                                    AsyncCopyItem item = {};
+                                    item.doneFn = onAsyncCopyDone;
+                                    item.doneCtx = this;
+                                    item.capIdx = e.index;
+                                    item.frameNum = fn;
+                                    item.materializeUbwc = true;
+                                    item.anchorPa = anchorPa;
+                                    if (gAsyncCopyQueue.push(item)) {
+                                        __atomic_fetch_add(&qcom_iris_apple_video_ext_stats[1], 1u, __ATOMIC_RELAXED);
+                                        asyncHandedOff = true;
+                                        okFrame = true;
+                                    } else {
+                                        IOLockLock(sink.lock);
+                                        __atomic_store_n(&capture[e.index].copyInFlight, false, __ATOMIC_RELEASE);
+                                        if (pendingCopies > 0u) --pendingCopies;
+                                        if (pendingCopies == 0u) IOLockWakeup(sink.lock, &pendingCopies, false);
+                                        IOLockUnlock(sink.lock);
+                                    }
+                                }
+                                if (!asyncHandedOff) {
+                                    __atomic_fetch_add(&qcom_iris_apple_video_stats[5], 1, __ATOMIC_RELAXED);
+                                    okFrame = true;
+                                }
+                            } else {
+                                recordErr(62, int32_t(e.index));
+                            }
+                            mapRef->release();
+                        } else {
+                            if (mapRef) mapRef->release();
+                            avdTrace("AVD ubwc-miss c=%u fn=%u ios=%u", avdCodec, fn, targetIosid);
+                        }
+                        if (!okFrame && !doDrc) requeueCaptureSlot(e.index);
+                        if (!doDrc) ensureUbwcQueuedBudget();
+                    } else if (capMode == CapMode::DirectLinear) {
+                        MappedBuf &slot = capture[e.index];
+                        SurfaceMapRef *slotMap = slot.pinnedMap;
+                        slot.pinnedMap = nullptr;
+                        if (slotMap && slot.pinnedIosid == targetIosid) {
+                            if (slotMap->pa0) irisVideoClearUbwcByAnchor(slotMap->pa0);
+                            slotMap->release();
+                            __atomic_fetch_add(&qcom_iris_apple_video_stats[5], 1, __ATOMIC_RELAXED);
+                            okFrame = true;
+                        } else {
+                            // Safety fallback if Iris33 returned an unexpected slot/surface pairing
+                            SurfaceView dstView = {};
+                            SurfaceMapRef *dstMap = nullptr;
+                            if (surfCache && surfCache->lookupMapped(targetIosid, dstView, dstMap, false)) {
+                                if (dstMap->pa0) irisVideoClearUbwcByAnchor(dstMap->pa0);
+                                CopyJob job = {};
+                                MappedBuf srcProxy = slot;
+                                if (slotMap) srcProxy.bytes = slotMap->kva;
+                                if (srcProxy.bytes) {
+                                    buildBounceCopyJob(srcProxy, dstView, dstMap->kva, job,
+                                                       frameYOff, frameUVOff, frameHasTileOff);
+                                    gCopyPool.execute(job, dstView.format);
+                                    __atomic_fetch_add(&qcom_iris_apple_video_stats[6], 1, __ATOMIC_RELAXED);
+                                    okFrame = true;
+                                }
+                                dstMap->release();
+                            }
+                            if (slotMap) slotMap->release();
+                        }
+                    } else if (capMode == CapMode::BounceAsync && capture[e.index].bytes) {
+                        // BounceAsync mode: decouple CopyPool onto gAsyncCopyQueue so VPU HW overlaps 100%!
+                        SurfaceView view = {};
+                        SurfaceMapRef *mapRef = nullptr;
+                        if (surfCache && surfCache->lookupMapped(targetIosid, view, mapRef, false)) {
+                            if (mapRef->pa0) irisVideoClearUbwcByAnchor(mapRef->pa0);
+                            CopyJob job = {};
+                            buildBounceCopyJob(capture[e.index], view, mapRef->kva, job,
+                                               frameYOff, frameUVOff, frameHasTileOff);
+                            if (!doDrc && gAsyncCopyQueue.ready) {
+                                IOLockLock(sink.lock);
+                                capture[e.index].copyInFlight = true;
+                                ++pendingCopies;
+                                IOLockUnlock(sink.lock);
+                                AsyncCopyItem item = {job, view.format, mapRef, onAsyncCopyDone, this, e.index, fn};
+                                if (gAsyncCopyQueue.push(item)) {
+                                    __atomic_fetch_add(&qcom_iris_apple_video_ext_stats[1], 1u, __ATOMIC_RELAXED);
+                                    asyncHandedOff = true;
+                                    okFrame = true;
+                                } else {
+                                    IOLockLock(sink.lock);
+                                    capture[e.index].copyInFlight = false;
+                                    if (pendingCopies > 0u) --pendingCopies;
+                                    if (pendingCopies == 0u) IOLockWakeup(sink.lock, &pendingCopies, false);
+                                    IOLockUnlock(sink.lock);
+                                }
+                            }
+                            if (!asyncHandedOff) {
+                                gCopyPool.execute(job, view.format);
+                                mapRef->release();
+                                __atomic_fetch_add(&qcom_iris_apple_video_stats[6], 1, __ATOMIC_RELAXED);
+                                okFrame = true;
+                            }
+                        } else {
+                            avdTrace("AVD cap-miss c=%u fn=%u ios=%u", avdCodec, fn, targetIosid);
+                        }
                     }
                 } else {
+                    if (capMode == CapMode::DirectLinear && capture[e.index].pinnedMap) {
+                        capture[e.index].pinnedMap->release();
+                        capture[e.index].pinnedMap = nullptr;
+                    }
                     avdTrace("AVD cap-skip c=%u fn=%u bu=%u fl=0x%x m=%d ios=%u",
                              avdCodec, fn, e.bytesused, e.flags, matched ? 1 : 0, targetIosid);
                 }
-                if (fn != 0xffffffffu && matched && onComplete) onComplete(completeCtx, fn, 0);
 
-                if ((e.flags & BufFlagLast) && drcPending) {
+                if (!asyncHandedOff) {
+                    if (!doDrc && capMode == CapMode::BounceAsync) requeueCaptureSlot(e.index);
+                    if (fn != 0xffffffffu && matched && onComplete)
+                        onComplete(completeCtx, fn, okFrame ? 0 : 0x13c);
+                }
+
+                if (doDrc) {
                     drcPending = false;
-                    uint32_t type = TypeCaptureMplane;
-                    (void)ioctl(IocStreamoff, &type, 4, 0);
-                    for (unsigned i = 0; i < captureCount; ++i) unmapMappedBuf(capture[i]);
-                    captureStreaming = false;
-                    captureCount = 0;
+                    tearDownCapture();
                     (void)startCapture();
                     continue;
                 }
-                requeueCaptureSlot(e.index);
             } else if (e.kind == MediaEvtError) {
-                IOLog("[qcom-iris-avd] Iris MediaEvtError codec=%u %ux%u captureStreaming=%d\n",
+                IOLog("[qcom-iris-avd] Iris33 MediaEvtError codec=%u %ux%u captureStreaming=%d\n",
                       avdCodec, width, height, captureStreaming ? 1 : 0);
                 captureFailed = true;
                 recordErr(70, 0);
@@ -1849,12 +4132,13 @@ struct AvdIrisDec {
     }
 
     static void workerEntry(void *arg, wait_result_t) {
-        thread_set_thread_name(current_thread(), "qcom-iris-avd");
+        thread_set_thread_name(current_thread(), "iris-avd-hw");
         static_cast<AvdIrisDec *>(arg)->workerLoop();
         thread_terminate(current_thread());
     }
 
     void teardown() {
+        unregisterDecSession(this);
         if (sink.lock && workerRunning) {
             IOLockLock(sink.lock);
             stopping = true;
@@ -1862,6 +4146,15 @@ struct AvdIrisDec {
             while (workerRunning) IOLockSleep(sink.lock, &workerRunning, THREAD_UNINT);
             IOLockUnlock(sink.lock);
             stopping = false;
+        }
+        if (sink.lock) {
+            IOLockLock(sink.lock);
+            waitPendingCopiesLocked();
+            IOLockUnlock(sink.lock);
+        }
+        const uint64_t sid = __atomic_load_n(&ubwcSessionId, __ATOMIC_ACQUIRE);
+        if (sid) {
+            irisVideoDetachUbwcSession(sid, 16u);
         }
         if (sink.active) {
             uint32_t type = TypeOutputMplane;
@@ -1880,18 +4173,65 @@ struct AvdIrisDec {
         }
         if (avcIdrAnnexB) { IOFree(avcIdrAnnexB, avcIdrAnnexBLen); avcIdrAnnexB = nullptr; avcIdrAnnexBLen = 0; }
         if (sink.lock) { IOLockFree(sink.lock); sink.lock = nullptr; }
-        outputStreaming = captureStreaming = drcPending = false;
+        outputStreaming = captureStreaming = drcPending = upgradeInProgress = false;
+        capMode = CapMode::None;
         captureCount = 0;
     }
 };
 
+static void registerDecSession(AvdIrisDec *s) {
+    if (!gDecSessLock || !s) return;
+    IOLockLock(gDecSessLock);
+    for (unsigned i = 0; i < kMaxActiveDecSessions; ++i) {
+        if (!gActiveDecSessions[i]) { gActiveDecSessions[i] = s; break; }
+    }
+    IOLockUnlock(gDecSessLock);
+}
+
+static void unregisterDecSession(AvdIrisDec *s) {
+    if (!gDecSessLock || !s) return;
+    IOLockLock(gDecSessLock);
+    for (unsigned i = 0; i < kMaxActiveDecSessions; ++i) {
+        if (gActiveDecSessions[i] == s) { gActiveDecSessions[i] = nullptr; break; }
+    }
+    IOLockUnlock(gDecSessLock);
+}
+
+static void onVideoCpuReaderCb(uint64_t sessionId, uint32_t /*iosid*/) {
+    if (!gDecSessLock || !sessionId) return;
+    IOLockLock(gDecSessLock);
+    for (unsigned i = 0; i < kMaxActiveDecSessions; ++i) {
+        AvdIrisDec *s = gActiveDecSessions[i];
+        if (s && __atomic_load_n(&s->ubwcSessionId, __ATOMIC_ACQUIRE) == sessionId) {
+            __atomic_store_n(&s->cpuReaderDetected, true, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    IOLockUnlock(gDecSessLock);
+}
+
 // ============================================================================
-// Encoder Session State (owned by AppleAVE2UserClient, backed by Qcom Iris)
+// Encoder Session State (owned by AppleAVE2UserClient, backed by Qcom Iris33)
 // ============================================================================
-static constexpr uint32_t kAvePoolCount = 4u;
-static constexpr uint32_t kAveCodedDataBytes = 2u * 1024u * 1024u;
+static constexpr uint32_t kAvePoolCount = 8u;
+static constexpr uint32_t kAveBestInputQueue = 8u;
+static constexpr uint32_t kAveMinInputQueue = 1u;
+static constexpr uint32_t kAveCodedDataBytes = 4u * 1024u * 1024u;
 static constexpr uint32_t kAveCodedHeaderBytes = 64u * 1024u;
 static constexpr uint32_t kAveFrameInfoStride = 0x11d80u;
+
+inline const uint8_t *findAnnexBStartCode3(const uint8_t *cur, const uint8_t *end) {
+    while (cur + 3 <= end) {
+        const uint8_t *z = static_cast<const uint8_t *>(memchr(cur, 0, size_t((end - 2) - cur)));
+        if (!z) return end;
+        if (z[1] == 0u) {
+            if (z[2] == 1u) return z;
+            if (z + 3 < end && z[2] == 0u && z[3] == 1u) return z;
+        }
+        cur = z + 1;
+    }
+    return end;
+}
 
 bool copyToTask(task_t task, uint64_t userAddr, const void *src, uint32_t size) {
     if (!task || !userAddr || !src || !size) return false;
@@ -1918,40 +4258,70 @@ struct EncSession {
     uint32_t aveCodec = 1u; // 1 = H.264, 2 = HEVC
     uint32_t width = 0, height = 0;
     uint32_t stride = 0, scanline = 0;
+    uint32_t inBufBytes = 0;
     uint32_t bitrate = 0, fps = 30u, gopSize = 30u;
     bool tenBit = false;
+    bool encUbwcInput = false;
+    bool encZeroCopyLinear = false;
     bool hwStarted = false;
     bool hwFailed = false;
+    bool draining = false;
+    bool eosReceived = false;
+    uint64_t drainWaitStartNs = 0;
+    uint64_t drainStartNs = 0;
 
     SurfaceView ucInfo = {};
+    SurfaceMapRef *ucInfoMap = nullptr;
     SurfaceView codedData[kAvePoolCount] = {};
+    SurfaceMapRef *codedDataMap[kAvePoolCount] = {};
     SurfaceView codedHeader[kAvePoolCount] = {};
+    SurfaceMapRef *codedHeaderMap[kAvePoolCount] = {};
     uint32_t poolCount = 0;
     uint32_t encodedCount = 0;
 
     MediaSessionSink sink;
     bool outputStreaming = false, captureStreaming = false;
-    bool stopping = false, workerRunning = false;
-    MappedBuf output[kOutputBuffers];
-    MappedBuf capture[6];
+    bool stopping = false, workerRunning = false, copyWorkerRunning = false;
+    int copyWake = 0;
+    MappedBuf output[kEncOutputBuffers];
+    bool outCopying[kEncOutputBuffers] = {};
+    MappedBuf capture[kEncCaptureBuffers];
+    unsigned outCount = 0;
     unsigned captureCount = 0;
+    unsigned outNextVictim = 0;
 
     struct EncJob {
         uint32_t ucIdx = 0;
         uint32_t dataType = 0;
         uint32_t frameNum = 0;
+        uint32_t yuvIosid = 0;
         SurfaceView yuv = {};
+        SurfaceMapRef *yuvMap = nullptr;
         bool yuvValid = false;
+        bool forceKey = false;
     };
-    EncJob jobQueue[32] = {};
+    EncJob jobQueue[64] = {};
     unsigned jobHead = 0, jobTail = 0;
+
+    struct ReadyJob {
+        uint32_t dataType = 0;
+        uint32_t ucIdx = 0;
+        uint32_t frameNum = 0;
+        unsigned outIdx = kEncOutputBuffers;
+        uint32_t bytesUsed = 0;
+        bool forceKey = false;
+        bool usedZeroCopy = false;
+        bool prepOk = false;
+    };
+    ReadyJob readyQueue[64] = {};
+    unsigned readyHead = 0, readyTail = 0;
 
     struct InFlight {
         bool used = false;
         uint32_t ucIdx = 0;
         uint32_t frameNum = 0;
     };
-    InFlight inFlight[16] = {};
+    InFlight inFlight[32] = {};
 
     uint8_t vps[256] = {}, sps[256] = {}, pps[256] = {};
     uint32_t vpsSize = 0, spsSize = 0, ppsSize = 0;
@@ -1963,27 +4333,50 @@ struct EncSession {
     bool isHevc() const { return aveCodec == 2u; }
 
     bool startWorker(task_t t, SurfaceCache *sc, uint32_t codec, const SurfaceView &uc,
-                     uint32_t br, uint32_t fr, NotifyFn cb, void *ctx) {
+                     SurfaceMapRef *ucMap, uint32_t br, uint32_t fr, NotifyFn cb, void *ctx) {
         task = t;
         surfCache = sc;
         aveCodec = (codec == 2u) ? 2u : 1u;
         ucInfo = uc;
+        ucInfoMap = ucMap;
+        if (ucInfoMap) ucInfoMap->retain();
         bitrate = br;
+        if (fr >= (1u << 16) && fr <= (240u << 16) && (fr & 0xffffu) == 0u) fr >>= 16;
         fps = (fr >= 1u && fr <= 240u) ? fr : 30u;
         onNotify = cb;
         notifyCtx = ctx;
         sink.lock = IOLockAlloc();
-        if (!sink.lock) return false;
+        if (!sink.lock) {
+            if (ucInfoMap) { ucInfoMap->release(); ucInfoMap = nullptr; }
+            return false;
+        }
         stopping = false;
         workerRunning = true;
+        copyWorkerRunning = true;
         thread_t th = nullptr;
-        if (kernel_thread_start(workerEntry, this, &th) != KERN_SUCCESS) {
+        if (kernel_thread_start_priority(workerEntry, this, CopyPool::kWorkerPri, &th) != KERN_SUCCESS) {
             workerRunning = false;
+            copyWorkerRunning = false;
             IOLockFree(sink.lock);
             sink.lock = nullptr;
+            if (ucInfoMap) { ucInfoMap->release(); ucInfoMap = nullptr; }
             return false;
         }
         thread_deallocate(th);
+        thread_t cth = nullptr;
+        if (kernel_thread_start_priority(copyWorkerEntry, this, CopyPool::kWorkerPri, &cth) != KERN_SUCCESS) {
+            IOLockLock(sink.lock);
+            copyWorkerRunning = false;
+            stopping = true;
+            IOLockWakeup(sink.lock, &sink.ring, false);
+            while (workerRunning) IOLockSleep(sink.lock, &workerRunning, THREAD_UNINT);
+            IOLockUnlock(sink.lock);
+            IOLockFree(sink.lock);
+            sink.lock = nullptr;
+            if (ucInfoMap) { ucInfoMap->release(); ucInfoMap = nullptr; }
+            return false;
+        }
+        thread_deallocate(cth);
         return true;
     }
 
@@ -1995,6 +4388,12 @@ struct EncSession {
                 releasePools();
                 return false;
             }
+            SurfaceView dummy = {};
+            (void)surfCache->lookupAnyMapped(codedData[i].id, dummy, codedDataMap[i]);
+            (void)surfCache->lookupAnyMapped(codedHeader[i].id, dummy, codedHeaderMap[i]);
+            if (codedHeaderMap[i] && codedHeaderMap[i]->kva) {
+                memset(codedHeaderMap[i]->kva, 0, kAveCodedHeaderBytes);
+            }
             poolCount = i + 1u;
         }
         return true;
@@ -2002,6 +4401,8 @@ struct EncSession {
 
     void releasePools() {
         for (uint32_t i = 0; i < poolCount; ++i) {
+            if (codedDataMap[i]) { codedDataMap[i]->release(); codedDataMap[i] = nullptr; }
+            if (codedHeaderMap[i]) { codedHeaderMap[i]->release(); codedHeaderMap[i] = nullptr; }
             if (surfCache) {
                 if (codedData[i].id) surfCache->releaseId(codedData[i].id);
                 if (codedHeader[i].id) surfCache->releaseId(codedHeader[i].id);
@@ -2010,17 +4411,18 @@ struct EncSession {
             codedHeader[i] = {};
         }
         poolCount = 0;
+        if (ucInfoMap) { ucInfoMap->release(); ucInfoMap = nullptr; }
     }
 
     bool enqueueJob(const EncJob &job) {
-        if (!sink.lock || !workerRunning) return false;
+        if (!sink.lock || !workerRunning || !copyWorkerRunning) return false;
         IOLockLock(sink.lock);
-        if (stopping || jobHead - jobTail >= 32u) {
+        if (stopping || jobHead - jobTail >= 64u) {
             IOLockUnlock(sink.lock);
             return false;
         }
-        jobQueue[jobHead++ % 32u] = job;
-        IOLockWakeup(sink.lock, &sink.ring, false);
+        jobQueue[jobHead++ % 64u] = job;
+        IOLockWakeup(sink.lock, &copyWake, false);
         IOLockUnlock(sink.lock);
         return true;
     }
@@ -2033,9 +4435,24 @@ struct EncSession {
         else capture[i].queued = true;
     }
 
-    bool ensureHwStarted(uint32_t w, uint32_t h, bool is10) {
+    bool surfaceMatchesEncLinear(const SurfaceView &yuv) const {
+        if (yuv.planes != 2u || yuv.plane[0].offset != 0ULL) return false;
+        const bool fmtOk = tenBit
+            ? (yuv.format == cc("x420") || yuv.format == cc("xf20"))
+            : (yuv.format == cc("420v") || yuv.format == cc("420f"));
+        if (!fmtOk) return false;
+        if (yuv.plane[0].bytesPerRow != stride || yuv.plane[1].bytesPerRow != stride) return false;
+        if (yuv.plane[1].offset != uint64_t(stride) * uint64_t(scanline)) return false;
+        return yuv.size >= inBufBytes;
+    }
+
+    bool ensureHwStarted(const SurfaceView &firstYuv, const SurfaceMapRef *firstMap) {
         if (hwStarted) return true;
         if (hwFailed) return false;
+        const uint32_t w = uint32_t(firstYuv.plane[0].width);
+        const uint32_t h = uint32_t(firstYuv.plane[0].height);
+        const bool is10 = (firstYuv.format == cc("x420") || firstYuv.format == cc("xf20") ||
+                           firstYuv.format == cc("p420") || firstYuv.format == cc("pf20"));
         width = (w + 1u) & ~1u;
         height = (h + 1u) & ~1u;
         if (width < 128u) width = 128u;
@@ -2061,62 +4478,129 @@ struct EncSession {
         f.height = height;
         f.pixelformat = isHevc() ? cc("CVEH") : cc("462H");
         f.num_planes = 1;
-        f.planes[0].sizeimage = width * height / 2u + 65536u;
+        const uint32_t capWant = (uint64_t(width) * height > 2097152ULL) ? kAveCodedDataBytes : (width * height / 2u + 262144u);
+        f.planes[0].sizeimage = capWant;
         r = ioctl(IocSFmt, &f, sizeof f, sizeof f);
         if (r) { recordErr(91, r, true); hwFailed = true; return false; }
 
-        f = {};
-        f.type = TypeOutputMplane;
-        f.width = width;
-        f.height = height;
-        f.pixelformat = tenBit ? cc("010P") : cc("21VN");
-        f.num_planes = 1;
-        f.planes[0].bytesperline = tenBit ? width * 2u : width;
-        f.planes[0].sizeimage = (tenBit ? width * 2u : width) * height * 3u / 2u;
-        r = ioctl(IocSFmt, &f, sizeof f, sizeof f);
-        if (r && tenBit) {
-            // Upstream IrisMedia encoder may only accept 8-bit NV12; down-convert in copyYuvToOutput().
-            tenBit = false;
+        // Check if input IOSurface carries a live Video UBWC companion (zero-copy transcode!)
+        QcomIrisVideoUbwcInfo uInfo = {};
+        const bool haveUbwc = (firstMap && firstMap->pa0 && irisVideoQueryUbwc(firstMap->pa0, &uInfo));
+        const bool ubwcMatch = haveUbwc &&
+            ((uInfo.format == kQcomIrisVideoUbwcTp10 && isHevc()) ||
+             (uInfo.format == kQcomIrisVideoUbwcNv12 && !tenBit)) &&
+            uInfo.width == width && uInfo.height == height;
+
+        encUbwcInput = false;
+        encZeroCopyLinear = false;
+
+        if (ubwcMatch) {
+            if (uInfo.format == kQcomIrisVideoUbwcTp10) tenBit = true;
+            V4l2Format uf = {};
+            uf.type = TypeOutputMplane;
+            uf.width = width;
+            uf.height = height;
+            uf.pixelformat = (uInfo.format == kQcomIrisVideoUbwcTp10) ? FourccQc10c : FourccQc08c;
+            uf.num_planes = 1;
+            uf.planes[0].sizeimage = uInfo.totalBytes;
+            if (ioctl(IocSFmt, &uf, sizeof uf, sizeof uf) == 0 &&
+                uf.pixelformat == ((uInfo.format == kQcomIrisVideoUbwcTp10) ? FourccQc10c : FourccQc08c)) {
+                stride = uf.planes[0].bytesperline ? uf.planes[0].bytesperline : uInfo.yStride;
+                scanline = uf.height >= height ? uf.height : height;
+                inBufBytes = uf.planes[0].sizeimage ? uf.planes[0].sizeimage : uInfo.totalBytes;
+                encUbwcInput = true;
+                irisVideoNoteHwConsumer(firstMap->pa0);
+            }
+        }
+
+        if (!encUbwcInput) {
+            // Try custom aligned linear stride/scanline matching client IOSurface for true zero-copy encode!
+            uint32_t reqStride = tenBit ? alignUpU32Local(width * 2u, 256u) : alignUpU32Local(width, 128u);
+            uint32_t reqScan = alignUpU32Local(height, 32u);
+            const bool linFmt = tenBit
+                ? (firstYuv.format == cc("x420") || firstYuv.format == cc("xf20"))
+                : (firstYuv.format == cc("420v") || firstYuv.format == cc("420f"));
+            const uint32_t sAlign = tenBit ? 256u : 128u;
+            if (linFmt && firstYuv.planes == 2u && firstYuv.plane[0].offset == 0ULL &&
+                firstYuv.plane[0].bytesPerRow == firstYuv.plane[1].bytesPerRow &&
+                firstYuv.plane[0].bytesPerRow >= reqStride &&
+                (firstYuv.plane[0].bytesPerRow % sAlign) == 0ULL &&
+                firstYuv.plane[1].offset > 0ULL &&
+                (firstYuv.plane[1].offset % firstYuv.plane[0].bytesPerRow) == 0ULL) {
+                const uint32_t candScan = uint32_t(firstYuv.plane[1].offset / firstYuv.plane[0].bytesPerRow);
+                if (candScan >= reqScan && (candScan % 32u) == 0u) {
+                    reqStride = uint32_t(firstYuv.plane[0].bytesPerRow);
+                    reqScan = candScan;
+                }
+            }
+
             f = {};
             f.type = TypeOutputMplane;
             f.width = width;
-            f.height = height;
-            f.pixelformat = cc("21VN");
+            f.height = reqScan;
+            f.pixelformat = tenBit ? FourccP010 : FourccNv12;
             f.num_planes = 1;
-            f.planes[0].bytesperline = width;
-            f.planes[0].sizeimage = width * height * 3u / 2u;
+            f.planes[0].bytesperline = reqStride;
+            f.planes[0].sizeimage = reqStride * reqScan * 3u / 2u;
             r = ioctl(IocSFmt, &f, sizeof f, sizeof f);
+            if (r) { recordErr(92, r, true); hwFailed = true; return false; }
+            stride = f.planes[0].bytesperline ? f.planes[0].bytesperline : reqStride;
+            scanline = f.height >= height ? f.height : reqScan;
+            inBufBytes = f.planes[0].sizeimage ? f.planes[0].sizeimage : (stride * scanline * 3u / 2u);
+            encZeroCopyLinear = surfaceMatchesEncLinear(firstYuv);
         }
-        if (r) { recordErr(92, r, true); hwFailed = true; return false; }
-        stride = f.planes[0].bytesperline ? f.planes[0].bytesperline : (tenBit ? width * 2u : width);
-        scanline = f.height >= height ? f.height : height;
 
         auto setCtrl = [&](uint32_t id, uint32_t val) {
             uint32_t ctrl[2] = {id, val};
             (void)ioctl(IocSCtrl, ctrl, sizeof ctrl, sizeof ctrl);
         };
-        const uint32_t targetBr = bitrate >= 100000u ? bitrate
-            : ((uint64_t(width) * height * 4ULL > 2000000ULL) ? uint32_t(uint64_t(width) * height * 4ULL) : 2000000u);
+        const uint64_t pixels = uint64_t(width) * uint64_t(height);
+        const uint32_t defaultBr = (pixels >= 3840ULL * 2160ULL) ? (tenBit ? 40000000u : 35000000u)
+                                 : (pixels >= 1920ULL * 1080ULL) ? 12000000u
+                                 : (uint32_t(pixels * 4ULL) > 2000000u ? uint32_t(pixels * 4ULL) : 2000000u);
+        const uint32_t targetBr = (bitrate >= 100000u && bitrate <= 160000000u) ? bitrate : defaultBr;
+        const uint32_t peakBr = (targetBr <= 106000000u) ? (targetBr + targetBr / 2u) : 160000000u;
+
+        setCtrl(CidSessionPriority, 0u);
         setCtrl(CidEncFrameRate, fps);
         setCtrl(CidEncBitrateMode, 0u); // VBR
         setCtrl(CidEncBitrate, targetBr);
+        setCtrl(CidEncBitratePeak, peakBr);
         setCtrl(CidEncGopSize, gopSize > 1u ? gopSize - 1u : 29u);
-        setCtrl(CidEncPrependSpsPpsToIdr, 1u);
+        if (isHevc()) {
+            setCtrl(CidEncHevcProfile, tenBit ? 2u : 0u); // Main10 or Main
+            setCtrl(CidEncHevcTier, (pixels >= 3840ULL * 2160ULL) ? 1u : 0u);
+        } else {
+            setCtrl(CidEncH264Profile, 4u); // High
+            setCtrl(CidEncEntropyMode, 1u); // CABAC
+        }
         setCtrl(CidEncRealTime, 1u);
+        const bool fullRange = (firstYuv.format == cc("420f") || firstYuv.format == cc("xf20") || firstYuv.format == cc("pf20"));
+        const uint32_t cPrim = tenBit ? 9u : 1u;  // BT.2020 or BT.709
+        const uint32_t cXfer = tenBit ? 16u : 1u; // PQ or BT.709
+        const uint32_t cMat  = tenBit ? 9u : 1u;  // BT.2020 or BT.709
+        setCtrl(CidEncColorInfo, (uint32_t(fullRange ? 1u : 0u) << 24) | (cPrim << 16) | (cXfer << 8) | cMat);
 
-        uint32_t reqOut[5] = {kOutputBuffers, TypeOutputMplane, MemoryUserPtr, 0, 0};
+        const bool is4KEnc = (pixels > 2097152ULL);
+        const unsigned wantOut = is4KEnc ? 8u : kEncOutputBuffers;
+        const unsigned wantCap = is4KEnc ? 10u : kEncCaptureBuffers;
+        uint32_t reqOut[5] = {wantOut, TypeOutputMplane, MemoryUserPtr, 0, 0};
         r = ioctl(IocReqbufs, reqOut, sizeof reqOut, sizeof reqOut);
-        if (r || reqOut[0] < kOutputBuffers) { recordErr(93, r, true); hwFailed = true; return false; }
-        for (unsigned i = 0; i < kOutputBuffers; ++i) {
-            if (!mapUserptrBuf(sink.device, sink.v4l2, TypeOutputMplane, i, output[i])) {
-                recordErr(93, -2, true); hwFailed = true; return false;
+        if (r || reqOut[0] < 4u) { recordErr(93, r, true); hwFailed = true; return false; }
+        outCount = reqOut[0] < kEncOutputBuffers ? reqOut[0] : kEncOutputBuffers;
+        // For zero-copy input modes, allocate bounce buffers lazily only if a frame needs conversion!
+        if (!encZeroCopyLinear && !encUbwcInput) {
+            for (unsigned i = 0; i < outCount; ++i) {
+                if (!mapUserptrBuf(sink.device, sink.v4l2, TypeOutputMplane, i, output[i])) {
+                    recordErr(93, -2, true); hwFailed = true; return false;
+                }
             }
         }
 
-        uint32_t reqCap[5] = {6, TypeCaptureMplane, MemoryUserPtr, 0, 0};
+        uint32_t reqCap[5] = {wantCap, TypeCaptureMplane, MemoryUserPtr, 0, 0};
         r = ioctl(IocReqbufs, reqCap, sizeof reqCap, sizeof reqCap);
         if (r || !reqCap[0]) { recordErr(94, r, true); hwFailed = true; return false; }
-        captureCount = reqCap[0] < 6u ? reqCap[0] : 6u;
+        captureCount = reqCap[0] < kEncCaptureBuffers ? reqCap[0] : kEncCaptureBuffers;
         for (unsigned i = 0; i < captureCount; ++i) {
             if (!mapUserptrBuf(sink.device, sink.v4l2, TypeCaptureMplane, i, capture[i])) {
                 recordErr(94, -2, true); hwFailed = true; return false;
@@ -2133,115 +4617,220 @@ struct EncSession {
         if (r) { recordErr(96, r, true); hwFailed = true; return false; }
         captureStreaming = true;
         hwStarted = true;
-        IOLog("[qcom-iris-ave] Iris encoder started %s %ux%u stride=%u scan=%u br=%u fps=%u%s\n",
+        IOLog("[pad-ave] Iris33 encoder started %s %ux%u stride=%u scan=%u br=%u fps=%u%s mode=%s slots=%u/%u coh=%d\n",
               isHevc() ? "HEVC" : "H264", width, height, stride, scanline, targetBr, fps,
-              tenBit ? " 10bit" : "");
+              tenBit ? " 10bit" : "",
+              encUbwcInput ? "ZC-UBWC" : (encZeroCopyLinear ? "ZC-LIN" : "COPY"),
+              outCount, captureCount, irisCoherent() ? 1 : 0);
         return true;
     }
 
-    bool copyYuvToOutput(const SurfaceView &yuv, MappedBuf &out) {
-        const uint32_t need = stride * scanline * 3u / 2u;
-        if (need > out.length) return false;
-        IOMemoryDescriptor *mem = IOMemoryDescriptor::withAddressRange(yuv.base, yuv.size, kIODirectionOut, task);
-        if (!mem || mem->prepare(kIODirectionOut) != kIOReturnSuccess) { OSSafeReleaseNULL(mem); return false; }
-        IOMemoryMap *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
-        const uint8_t *src = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
-        bool ok = false;
-        if (src) {
-            const bool srcP010 = (yuv.format == cc("x420") || yuv.format == cc("xf20"));
-            const bool srcP420 = (yuv.format == cc("p420") || yuv.format == cc("pf20"));
-            const uint32_t rowBytes = tenBit ? width * 2u : width;
-            const uint32_t copyH = height < yuv.plane[0].height ? height : uint32_t(yuv.plane[0].height);
-            const uint32_t copyCh = (height / 2u) < yuv.plane[1].height ? (height / 2u) : uint32_t(yuv.plane[1].height);
-            uint8_t *dstY = out.bytes;
-            uint8_t *dstUV = out.bytes + uint64_t(stride) * scanline;
-            if (!tenBit && !srcP010 && !srcP420) {
-                const uint32_t n0 = rowBytes < yuv.plane[0].bytesPerRow ? rowBytes : uint32_t(yuv.plane[0].bytesPerRow);
-                const uint32_t n1 = rowBytes < yuv.plane[1].bytesPerRow ? rowBytes : uint32_t(yuv.plane[1].bytesPerRow);
-                for (uint32_t y = 0; y < copyH; ++y)
-                    memcpy(dstY + uint64_t(y) * stride, src + yuv.plane[0].offset + y * yuv.plane[0].bytesPerRow, n0);
-                for (uint32_t y = 0; y < copyCh; ++y)
-                    memcpy(dstUV + uint64_t(y) * stride, src + yuv.plane[1].offset + y * yuv.plane[1].bytesPerRow, n1);
-            } else if (tenBit && srcP010) {
-                const uint32_t n0 = rowBytes < yuv.plane[0].bytesPerRow ? rowBytes : uint32_t(yuv.plane[0].bytesPerRow);
-                const uint32_t n1 = rowBytes < yuv.plane[1].bytesPerRow ? rowBytes : uint32_t(yuv.plane[1].bytesPerRow);
-                for (uint32_t y = 0; y < copyH; ++y)
-                    memcpy(dstY + uint64_t(y) * stride, src + yuv.plane[0].offset + y * yuv.plane[0].bytesPerRow, n0);
-                for (uint32_t y = 0; y < copyCh; ++y)
-                    memcpy(dstUV + uint64_t(y) * stride, src + yuv.plane[1].offset + y * yuv.plane[1].bytesPerRow, n1);
-            } else if (srcP420) {
-                auto unpackRow = [&](uint8_t *dstRow, const uint8_t *srcRow, uint32_t samples, uint64_t srcBpr) {
-                    const uint32_t *wsrc = reinterpret_cast<const uint32_t *>(srcRow);
-                    const uint32_t maxW = uint32_t(srcBpr / 4u);
-                    if (tenBit) {
-                        uint16_t *wdst = reinterpret_cast<uint16_t *>(dstRow);
-                        for (uint32_t x = 0; x < samples; ++x) {
-                            const uint32_t g = x / 3u;
-                            const uint32_t wv = (g < maxW) ? wsrc[g] : 0u;
-                            wdst[x] = uint16_t(((wv >> ((x % 3u) * 10u)) & 0x3ffu) << 6);
-                        }
-                    } else {
-                        for (uint32_t x = 0; x < samples; ++x) {
-                            const uint32_t g = x / 3u;
-                            const uint32_t wv = (g < maxW) ? wsrc[g] : 0u;
-                            dstRow[x] = uint8_t(((wv >> ((x % 3u) * 10u)) & 0x3ffu) >> 2);
-                        }
+    bool copyYuvToOutput(const SurfaceView &yuv, const SurfaceMapRef *srcMap, MappedBuf &out) {
+        const uint32_t need = inBufBytes ? inBufBytes : (stride * scanline * 3u / 2u);
+        if (!out.buffer || !out.bytes || need > out.length || !srcMap || !srcMap->kva) return false;
+        const uint8_t *src = srcMap->kva;
+        const bool srcBgra = (yuv.format == cc("BGRA"));
+        const bool srcP010 = (yuv.format == cc("x420") || yuv.format == cc("xf20"));
+        const bool srcP420 = (yuv.format == cc("p420") || yuv.format == cc("pf20"));
+        const uint32_t copyH = height < yuv.plane[0].height ? height : uint32_t(yuv.plane[0].height);
+        const uint32_t copyCh = srcBgra ? (copyH / 2u)
+            : ((height / 2u) < yuv.plane[1].height ? (height / 2u) : uint32_t(yuv.plane[1].height));
+
+        CopyJob job = {};
+        job.luma = src + yuv.plane[0].offset;
+        job.chroma = srcBgra ? nullptr : (src + yuv.plane[1].offset);
+        job.dstY = out.bytes;
+        job.dstUV = out.bytes + uint64_t(stride) * scanline;
+        job.w = width;
+        job.h = copyH;
+        job.cRows = copyCh;
+        job.captureStride = uint32_t(yuv.plane[0].bytesPerRow);
+        job.srcBpr1 = srcBgra ? 0u : uint32_t(yuv.plane[1].bytesPerRow);
+        job.dstBpr0 = stride;
+        job.dstBpr1 = stride;
+        job.srcCoherent = true;
+        job.skipDstCvac = irisCoherent();
+
+        if (srcBgra) {
+            job.mode = CopyJob::EncBgraToNv12;
+        } else if (srcP420) {
+            job.mode = tenBit ? CopyJob::EncUnpackP420ToP010 : CopyJob::EncUnpackP420ToNv12;
+        } else {
+            job.mode = CopyJob::DecCopy;
+            job.p010 = srcP010;
+            job.wide = tenBit;
+            job.packed10 = false;
+            job.fastMemcpy = (srcP010 == tenBit &&
+                              yuv.plane[0].bytesPerRow == stride &&
+                              yuv.plane[1].bytesPerRow == stride);
+        }
+        gCopyPool.execute(job, yuv.format);
+        return true;
+    }
+
+    bool writeCodedToPoolDirect(uint32_t bufIdx, uint32_t ucIdx, bool isKey,
+                                const uint8_t *const *nalPtrs, const uint32_t *nalLens,
+                                uint32_t sliceCount, uint32_t &outTotalBytes) {
+        const bool hevc = isHevc();
+        static const uint8_t kSc4[4] = {0, 0, 0, 1};
+        uint32_t sliceOffs[32] = {}, sliceSizes[32] = {};
+        uint32_t vclOff = 0;
+        bool okData = false;
+
+        if (codedDataMap[bufIdx] && codedDataMap[bufIdx]->kva) {
+            uint8_t *dst = codedDataMap[bufIdx]->kva;
+            const uint64_t dstCap = codedDataMap[bufIdx]->size < kAveCodedDataBytes
+                ? codedDataMap[bufIdx]->size : uint64_t(kAveCodedDataBytes);
+            for (uint32_t i = 0; i < sliceCount; ++i) {
+                const uint32_t sz4 = 4u + nalLens[i];
+                if (uint64_t(vclOff) + sz4 > dstCap) break;
+                memcpy(dst + vclOff, kSc4, 4u);
+                memcpy(dst + vclOff + 4u, nalPtrs[i], nalLens[i]);
+                sliceOffs[i] = vclOff;
+                sliceSizes[i] = sz4;
+                vclOff += sz4;
+            }
+            okData = (vclOff > 0u);
+        } else {
+            uint32_t need = 0;
+            for (uint32_t i = 0; i < sliceCount; ++i) need += 4u + nalLens[i];
+            if (need > 0u && need <= kAveCodedDataBytes) {
+                uint8_t *tmp = static_cast<uint8_t *>(IOMalloc(need));
+                if (tmp) {
+                    for (uint32_t i = 0; i < sliceCount; ++i) {
+                        const uint32_t sz4 = 4u + nalLens[i];
+                        memcpy(tmp + vclOff, kSc4, 4u);
+                        memcpy(tmp + vclOff + 4u, nalPtrs[i], nalLens[i]);
+                        sliceOffs[i] = vclOff;
+                        sliceSizes[i] = sz4;
+                        vclOff += sz4;
                     }
-                };
-                for (uint32_t y = 0; y < copyH; ++y)
-                    unpackRow(dstY + uint64_t(y) * stride, src + yuv.plane[0].offset + y * yuv.plane[0].bytesPerRow, width, yuv.plane[0].bytesPerRow);
-                for (uint32_t y = 0; y < copyCh; ++y)
-                    unpackRow(dstUV + uint64_t(y) * stride, src + yuv.plane[1].offset + y * yuv.plane[1].bytesPerRow, width, yuv.plane[1].bytesPerRow);
-            } else {
-                // 10-bit P010 -> 8-bit NV12
-                for (uint32_t y = 0; y < copyH; ++y) {
-                    const uint16_t *inRow = reinterpret_cast<const uint16_t *>(src + yuv.plane[0].offset + y * yuv.plane[0].bytesPerRow);
-                    uint8_t *outRow = dstY + uint64_t(y) * stride;
-                    for (uint32_t x = 0; x < width; ++x) outRow[x] = uint8_t(inRow[x] >> 8);
-                }
-                for (uint32_t y = 0; y < copyCh; ++y) {
-                    const uint16_t *inRow = reinterpret_cast<const uint16_t *>(src + yuv.plane[1].offset + y * yuv.plane[1].bytesPerRow);
-                    uint8_t *outRow = dstUV + uint64_t(y) * stride;
-                    for (uint32_t x = 0; x < width; ++x) outRow[x] = uint8_t(inRow[x] >> 8);
+                    okData = copyToTask(task, codedData[bufIdx].base, tmp, vclOff);
+                    IOFree(tmp, need);
                 }
             }
-            ok = true;
         }
-        OSSafeReleaseNULL(map);
-        mem->complete(kIODirectionOut);
-        mem->release();
-        return ok;
+        outTotalBytes = vclOff;
+
+        bool okHdr = false;
+        if (codedHeaderMap[bufIdx] && codedHeaderMap[bufIdx]->kva && codedHeaderMap[bufIdx]->size >= kAveCodedHeaderBytes) {
+            uint8_t *h = codedHeaderMap[bufIdx]->kva;
+            memcpy(h + 0x118u, &sliceCount, 4);
+            for (uint32_t i = 0; i < sliceCount; ++i) {
+                const uint32_t eOff = 0x11cu + i * 16u;
+                const uint32_t z = 0u;
+                memcpy(h + eOff + 0u, &sliceOffs[i], 4);
+                memcpy(h + eOff + 4u, &sliceSizes[i], 4);
+                memcpy(h + eOff + 8u, &z, 4);
+                memcpy(h + eOff + 12u, &z, 4);
+            }
+            uint32_t psCount = 0;
+            if (isKey || encodedCount == 1u) {
+                uint32_t psOff = 0;
+                auto addPs = [&](uint32_t eType, const uint8_t *nalBytes, uint32_t nalSz) {
+                    if (!nalSz || 0xb2fcu + psOff + 4u + nalSz > kAveCodedHeaderBytes || psCount >= 8u) return;
+                    const uint32_t sz4 = 4u + nalSz;
+                    const uint32_t eOff = 0xb1acu + psCount * 16u;
+                    const uint32_t layer0 = 0u;
+                    memcpy(h + eOff + 0u, &eType, 4);
+                    memcpy(h + eOff + 4u, &layer0, 4);
+                    memcpy(h + eOff + 8u, &psOff, 4);
+                    memcpy(h + eOff + 12u, &sz4, 4);
+                    memcpy(h + 0xb2fcu + psOff, kSc4, 4);
+                    memcpy(h + 0xb2fcu + psOff + 4u, nalBytes, nalSz);
+                    psOff += sz4;
+                    ++psCount;
+                };
+                if (hevc && vpsSize) addPs(1u, vps, vpsSize);
+                if (spsSize) addPs(2u, sps, spsSize);
+                if (ppsSize) addPs(3u, pps, ppsSize);
+            }
+            memcpy(h + 0xb1a8u, &psCount, 4);
+            okHdr = true;
+        } else {
+            uint8_t *hdrBuf = static_cast<uint8_t *>(IOMallocZero(kAveCodedHeaderBytes));
+            if (hdrBuf) {
+                memcpy(hdrBuf + 0x118u, &sliceCount, 4);
+                for (uint32_t i = 0; i < sliceCount; ++i) {
+                    const uint32_t eOff = 0x11cu + i * 16u;
+                    memcpy(hdrBuf + eOff + 0u, &sliceOffs[i], 4);
+                    memcpy(hdrBuf + eOff + 4u, &sliceSizes[i], 4);
+                }
+                if (isKey || encodedCount == 1u) {
+                    uint32_t psCount = 0, psOff = 0;
+                    auto addPs = [&](uint32_t eType, const uint8_t *nalBytes, uint32_t nalSz) {
+                        if (!nalSz || 0xb2fcu + psOff + 4u + nalSz > kAveCodedHeaderBytes || psCount >= 8u) return;
+                        const uint32_t sz4 = 4u + nalSz;
+                        const uint32_t eOff = 0xb1acu + psCount * 16u;
+                        const uint32_t layer0 = 0u;
+                        memcpy(hdrBuf + eOff + 0u, &eType, 4);
+                        memcpy(hdrBuf + eOff + 4u, &layer0, 4);
+                        memcpy(hdrBuf + eOff + 8u, &psOff, 4);
+                        memcpy(hdrBuf + eOff + 12u, &sz4, 4);
+                        memcpy(hdrBuf + 0xb2fcu + psOff, kSc4, 4);
+                        memcpy(hdrBuf + 0xb2fcu + psOff + 4u, nalBytes, nalSz);
+                        psOff += sz4;
+                        ++psCount;
+                    };
+                    if (hevc && vpsSize) addPs(1u, vps, vpsSize);
+                    if (spsSize) addPs(2u, sps, spsSize);
+                    if (ppsSize) addPs(3u, pps, ppsSize);
+                    memcpy(hdrBuf + 0xb1a8u, &psCount, 4);
+                }
+                okHdr = copyToTask(task, codedHeader[bufIdx].base, hdrBuf, kAveCodedHeaderBytes);
+                IOFree(hdrBuf, kAveCodedHeaderBytes);
+            }
+        }
+
+        const uint64_t slotOff = uint64_t(ucIdx) * kAveFrameInfoStride;
+        const uint32_t fType = isKey ? 3u : 2u; // 3 = IDR/I sync sample, 2 = P frame
+        bool okSlot = false;
+        if (ucInfoMap && ucInfoMap->kva && slotOff + 0x1000u <= ucInfoMap->size) {
+            memcpy(ucInfoMap->kva + slotOff + 0xcb4u, &bufIdx, 4u);
+            memcpy(ucInfoMap->kva + slotOff + 0x998u, &fType, 4u);
+            okSlot = true;
+        } else if (slotOff + 0x1000u <= ucInfo.size) {
+            okSlot = copyToTask(task, ucInfo.base + slotOff + 0xcb4u, &bufIdx, 4u) &&
+                     copyToTask(task, ucInfo.base + slotOff + 0x998u, &fType, 4u);
+        }
+        __asm__ volatile("dsb ish" ::: "memory");
+        return okData && okHdr && okSlot;
     }
 
     void handleCodedCapture(unsigned capIdx, uint32_t bytesused, uint32_t flags, int64_t secTag) {
-        if (capture[capIdx].buffer)
+        const uint32_t ucIdx = uint32_t(secTag);
+        if ((flags & BufFlagError) != 0u) {
+            bool matched = false;
+            IOLockLock(sink.lock);
+            for (InFlight &f : inFlight) {
+                if (f.used && f.ucIdx == ucIdx) { f.used = false; matched = true; break; }
+            }
+            if (drainWaitStartNs) drainWaitStartNs = nowNs();
+            IOLockUnlock(sink.lock);
+            recordErr(99, int32_t(ucIdx), true);
+            if (matched && onNotify) onNotify(notifyCtx, 1u, 7u, ucIdx);
+            return;
+        }
+        if (!bytesused) return;
+        if (capture[capIdx].buffer && !irisCoherent())
             capture[capIdx].buffer->performOperation(kIOMemoryIncoherentIOFlush, 0, bytesused);
         const uint8_t *p = capture[capIdx].bytes;
         const uint8_t *end = p + bytesused;
 
-        uint8_t *vclBuf = static_cast<uint8_t *>(IOMalloc(bytesused + 256u));
-        uint8_t *hdrBuf = static_cast<uint8_t *>(IOMallocZero(kAveCodedHeaderBytes));
-        if (!vclBuf || !hdrBuf) {
-            if (vclBuf) IOFree(vclBuf, bytesused + 256u);
-            if (hdrBuf) IOFree(hdrBuf, kAveCodedHeaderBytes);
-            return;
-        }
-
-        uint32_t vclOff = 0;
+        const uint8_t *nalPtrs[32] = {};
+        uint32_t nalLens[32] = {};
         uint32_t sliceCount = 0;
+        uint32_t totalEst = 0;
         bool hasPicture = false;
         bool isKey = (flags & BufFlagKeyframe) != 0;
         const bool hevc = isHevc();
 
         while (p < end) {
-            const uint8_t *start = p;
-            while (start + 3 <= end && !(start[0] == 0 && start[1] == 0 && start[2] == 1)) ++start;
+            const uint8_t *start = findAnnexBStartCode3(p, end);
             if (start + 3 > end) break;
-            const uint8_t *nal = start + 3;
-            const uint8_t *next = nal;
-            while (next + 3 <= end && !(next[0] == 0 && next[1] == 0 &&
-                   (next[2] == 1 || (next[2] == 0 && next + 3 < end && next[3] == 1)))) ++next;
-            if (next + 3 > end) next = end;
+            const uint8_t *nal = (start[2] == 1u) ? (start + 3) : (start + 4);
+            if (nal >= end) break;
+            const uint8_t *next = findAnnexBStartCode3(nal, end);
             const uint32_t n = uint32_t(next - nal);
             p = next;
             if (!n) continue;
@@ -2266,80 +4855,201 @@ struct EncSession {
             hasPicture = true;
             if (hevc ? (type >= 16u && type <= 21u) : (type == 5u)) isKey = true;
 
-            if (sliceCount < 32u && vclOff + 4u + n <= kAveCodedDataBytes) {
-                static const uint8_t kSc4[4] = {0, 0, 0, 1};
-                const uint32_t entryOff = 0x11cu + sliceCount * 16u;
-                const uint32_t sliceSz = 4u + n;
-                memcpy(vclBuf + vclOff, kSc4, 4);
-                memcpy(vclBuf + vclOff + 4u, nal, n);
-                memcpy(hdrBuf + entryOff + 0u, &vclOff, 4);
-                memcpy(hdrBuf + entryOff + 4u, &sliceSz, 4);
-                // headerOffset = 0, headerSize = 0 (already zeroed)
-                vclOff += sliceSz;
+            if (sliceCount < 32u && totalEst + 4u + n <= kAveCodedDataBytes) {
+                nalPtrs[sliceCount] = nal;
+                nalLens[sliceCount] = n;
+                totalEst += 4u + n;
                 ++sliceCount;
             }
         }
 
-        uint32_t ucIdx = uint32_t(secTag);
+        // Standalone parameter-set packet (no VCL slices): keep cached VPS/SPS/PPS, do NOT consume inFlight!
+        if (!hasPicture || sliceCount == 0u) return;
+
         bool matched = false;
         IOLockLock(sink.lock);
         for (InFlight &f : inFlight) {
             if (f.used && f.ucIdx == ucIdx) { f.used = false; matched = true; break; }
         }
+        if (drainWaitStartNs) drainWaitStartNs = nowNs();
         IOLockUnlock(sink.lock);
 
-        if (hasPicture && sliceCount > 0u && matched && poolCount > 0u) {
+        if (matched && poolCount > 0u) {
             const uint32_t bufIdx = (encodedCount++) % poolCount;
-            memcpy(hdrBuf + 0x118u, &sliceCount, 4);
-
-            // Emit sPSInfo at +0xb1a8 and 4-byte Annex-B PS bytes at +0xb2fc on keyframe / first frame
-            if (isKey || encodedCount == 1u) {
-                uint32_t psCount = 0;
-                uint32_t psOff = 0;
-                static const uint8_t kSc4[4] = {0, 0, 0, 1};
-                auto addPs = [&](uint32_t eType, const uint8_t *nalBytes, uint32_t nalSz) {
-                    if (!nalSz || 0xb2fcu + psOff + 4u + nalSz > kAveCodedHeaderBytes || psCount >= 8u) return;
-                    const uint32_t sz4 = 4u + nalSz;
-                    const uint32_t eOff = 0xb1acu + psCount * 16u;
-                    const uint32_t layer0 = 0u;
-                    memcpy(hdrBuf + eOff + 0u, &eType, 4);
-                    memcpy(hdrBuf + eOff + 4u, &layer0, 4);
-                    memcpy(hdrBuf + eOff + 8u, &psOff, 4);
-                    memcpy(hdrBuf + eOff + 12u, &sz4, 4);
-                    memcpy(hdrBuf + 0xb2fcu + psOff, kSc4, 4);
-                    memcpy(hdrBuf + 0xb2fcu + psOff + 4u, nalBytes, nalSz);
-                    psOff += sz4;
-                    ++psCount;
-                };
-                if (hevc && vpsSize) addPs(1u, vps, vpsSize);
-                if (spsSize) addPs(2u, sps, spsSize);
-                if (ppsSize) addPs(3u, pps, ppsSize);
-                memcpy(hdrBuf + 0xb1a8u, &psCount, 4);
-            }
-
-            const bool okData = copyToTask(task, codedData[bufIdx].base, vclBuf, vclOff);
-            const bool okHdr = copyToTask(task, codedHeader[bufIdx].base, hdrBuf, kAveCodedHeaderBytes);
-            const uint64_t slotBase = ucInfo.base + uint64_t(ucIdx) * kAveFrameInfoStride;
-            const uint32_t fType = isKey ? 3u : 2u; // 3 = IDR/I sync sample, 2 = P frame
-            const bool okSlot = (slotBase + 0x1000u <= ucInfo.base + ucInfo.size) &&
-                                copyToTask(task, slotBase + 0xcb4u, &bufIdx, 4u) &&
-                                copyToTask(task, slotBase + 0x998u, &fType, 4u);
-            if (okData && okHdr && okSlot) {
+            uint32_t vclOff = 0;
+            const bool okWrite = writeCodedToPoolDirect(bufIdx, ucIdx, isKey, nalPtrs, nalLens, sliceCount, vclOff);
+            if (okWrite) {
                 __atomic_fetch_add(&qcom_iris_apple_video_stats[11], 1, __ATOMIC_RELAXED);
             } else {
                 recordErr(98, 0, true);
             }
-            if (!(okData && okHdr && okSlot)) {
-                IOLog("[qcom-iris-ave] frame#%u idx=%u buf=%u ok=(%d,%d,%d)\n",
-                      encodedCount, ucIdx, bufIdx, okData ? 1 : 0, okHdr ? 1 : 0, okSlot ? 1 : 0);
+            if (encodedCount <= 4u || !okWrite) {
+                IOLog("[pad-ave] frame#%u idx=%u buf=%u key=%d slices=%u bytes=%u ps=(%u,%u,%u) ok=%d\n",
+                      encodedCount, ucIdx, bufIdx, isKey ? 1 : 0, sliceCount, vclOff,
+                      vpsSize, spsSize, ppsSize, okWrite ? 1 : 0);
             }
-            if (onNotify) onNotify(notifyCtx, (okData && okHdr && okSlot) ? 0u : 1u, 7u, ucIdx);
-        } else if (matched) {
-            if (onNotify) onNotify(notifyCtx, 0u, 7u, ucIdx);
+            if (onNotify) onNotify(notifyCtx, okWrite ? 0u : 1u, 7u, ucIdx);
         }
+    }
 
-        IOFree(vclBuf, bytesused + 256u);
-        IOFree(hdrBuf, kAveCodedHeaderBytes);
+    unsigned pickOutSlotLocked(uint32_t iosid) {
+        if (iosid) {
+            for (unsigned i = 0; i < outCount; ++i) {
+                if (!output[i].queued && !outCopying[i] && output[i].pinnedIosid == iosid) return i;
+            }
+        }
+        for (unsigned k = 0; k < outCount; ++k) {
+            const unsigned i = (outNextVictim + k) % outCount;
+            if (!output[i].queued && !outCopying[i]) {
+                outNextVictim = (i + 1u) % outCount;
+                return i;
+            }
+        }
+        return outCount;
+    }
+
+    // Decoupled pre-copy / surface-prep worker: runs copyYuvToOutput() (6-thread NEON CopyPool)
+    // completely off workerLoop() so YUV copy overlaps 100% with Iris33 HW STAGE_2 encode!
+    void copyWorkerLoop() {
+        for (;;) {
+            IOLockLock(sink.lock);
+            for (;;) {
+                if (stopping) {
+                    copyWorkerRunning = false;
+                    IOLockWakeup(sink.lock, &copyWorkerRunning, false);
+                    IOLockUnlock(sink.lock);
+                    return;
+                }
+                if (jobHead != jobTail && (readyHead - readyTail) < 64u) {
+                    const EncJob &peek = jobQueue[jobTail % 64u];
+                    if (peek.dataType != 7u) break;
+                    if (!hwStarted && !hwFailed && peek.yuvValid) break;
+                    if (!hwStarted || !peek.yuvValid) break;
+                    if (pickOutSlotLocked(peek.yuvIosid) < outCount) break;
+                }
+                IOLockSleep(sink.lock, &copyWake, THREAD_UNINT);
+            }
+
+            const EncJob &peek = jobQueue[jobTail % 64u];
+            if (peek.dataType != 7u) {
+                const EncJob passJob = jobQueue[jobTail++ % 64u];
+                ReadyJob rj = {};
+                rj.dataType = passJob.dataType;
+                rj.ucIdx = passJob.ucIdx;
+                rj.frameNum = passJob.frameNum;
+                readyQueue[readyHead++ % 64u] = rj;
+                IOLockWakeup(sink.lock, &sink.ring, false);
+                IOLockUnlock(sink.lock);
+                if (passJob.yuvMap) passJob.yuvMap->release();
+                continue;
+            }
+
+            if (!hwStarted && !hwFailed && peek.yuvValid) {
+                const EncJob firstJob = peek;
+                IOLockUnlock(sink.lock);
+                (void)ensureHwStarted(firstJob.yuv, firstJob.yuvMap);
+                continue;
+            }
+
+            if (!hwStarted || !peek.yuvValid) {
+                const EncJob badJob = jobQueue[jobTail++ % 64u];
+                ReadyJob rj = {};
+                rj.dataType = 7u;
+                rj.ucIdx = badJob.ucIdx;
+                rj.frameNum = badJob.frameNum;
+                rj.prepOk = false;
+                readyQueue[readyHead++ % 64u] = rj;
+                IOLockWakeup(sink.lock, &sink.ring, false);
+                IOLockUnlock(sink.lock);
+                if (badJob.yuvMap) badJob.yuvMap->release();
+                continue;
+            }
+
+            const unsigned outIdx = pickOutSlotLocked(peek.yuvIosid);
+            if (outIdx >= outCount) {
+                IOLockUnlock(sink.lock);
+                continue;
+            }
+            const EncJob job = jobQueue[jobTail++ % 64u];
+            outCopying[outIdx] = true;
+            IOLockUnlock(sink.lock);
+
+            MappedBuf &slot = output[outIdx];
+            bool prepOk = false;
+            bool usedZeroCopy = false;
+            uint32_t bytesUsed = inBufBytes ? inBufBytes : (stride * scanline * 3u / 2u);
+
+            if (encUbwcInput && job.yuvMap && job.yuvMap->pa0) {
+                IOMemoryDescriptor *compDesc = nullptr;
+                QcomIrisVideoUbwcInfo uInfo = {};
+                if (irisVideoRetainUbwc(job.yuvMap->pa0, &compDesc, &uInfo) && compDesc) {
+                    irisVideoNoteHwConsumer(job.yuvMap->pa0);
+                    if (slot.extComp) { slot.extComp->complete(); slot.extComp->release(); slot.extComp = nullptr; }
+                    if (slot.pinnedMap) { slot.pinnedMap->release(); slot.pinnedMap = nullptr; }
+                    slot.extComp = compDesc;
+                    slot.pinnedIosid = job.yuvIosid;
+                    slot.bytes = nullptr;
+                    slot.length = uInfo.totalBytes;
+                    bytesUsed = uInfo.totalBytes;
+                    prepOk = true;
+                    usedZeroCopy = true;
+                    __atomic_fetch_add(&qcom_iris_apple_video_ext_stats[3], 1u, __ATOMIC_RELAXED);
+                }
+            } else if (encZeroCopyLinear && job.yuvMap && surfaceMatchesEncLinear(job.yuv)) {
+                if (job.yuvMap->pa0 && irisVideoQueryUbwc(job.yuvMap->pa0, nullptr)) {
+                    (void)irisVideoMaterializeByAnchor(job.yuvMap->pa0);
+                }
+                if (slot.extComp) { slot.extComp->complete(); slot.extComp->release(); slot.extComp = nullptr; }
+                if (slot.pinnedMap) { slot.pinnedMap->release(); slot.pinnedMap = nullptr; }
+                slot.pinnedMap = job.yuvMap;
+                slot.pinnedMap->retain();
+                slot.pinnedIosid = job.yuvIosid;
+                slot.bytes = job.yuvMap->kva;
+                slot.length = bytesUsed;
+                prepOk = true;
+                usedZeroCopy = true;
+            } else if (!encUbwcInput) {
+                if (job.yuvMap && job.yuvMap->pa0 && irisVideoQueryUbwc(job.yuvMap->pa0, nullptr)) {
+                    (void)irisVideoMaterializeByAnchor(job.yuvMap->pa0);
+                }
+                if (slot.extComp) { slot.extComp->complete(); slot.extComp->release(); slot.extComp = nullptr; }
+                if (slot.pinnedMap) { slot.pinnedMap->release(); slot.pinnedMap = nullptr; }
+                if (!slot.buffer) {
+                    (void)mapUserptrBuf(sink.device, sink.v4l2, TypeOutputMplane, outIdx, slot);
+                }
+                prepOk = copyYuvToOutput(job.yuv, job.yuvMap, slot);
+                if (prepOk) __atomic_fetch_add(&qcom_iris_apple_video_ext_stats[2], 1u, __ATOMIC_RELAXED);
+            }
+
+            if (job.yuvMap) job.yuvMap->release();
+
+            IOLockLock(sink.lock);
+            outCopying[outIdx] = false;
+            if (prepOk) {
+                slot.queued = true;
+            } else {
+                if (slot.pinnedMap) { slot.pinnedMap->release(); slot.pinnedMap = nullptr; }
+                if (slot.extComp) { slot.extComp->complete(); slot.extComp->release(); slot.extComp = nullptr; }
+            }
+            ReadyJob rj = {};
+            rj.dataType = 7u;
+            rj.ucIdx = job.ucIdx;
+            rj.frameNum = job.frameNum;
+            rj.outIdx = outIdx;
+            rj.bytesUsed = bytesUsed;
+            rj.forceKey = job.forceKey;
+            rj.usedZeroCopy = usedZeroCopy;
+            rj.prepOk = prepOk;
+            readyQueue[readyHead++ % 64u] = rj;
+            IOLockWakeup(sink.lock, &sink.ring, false);
+            IOLockUnlock(sink.lock);
+        }
+    }
+
+    static void copyWorkerEntry(void *arg, wait_result_t) {
+        thread_set_thread_name(current_thread(), "iris-ave-cp");
+        static_cast<EncSession *>(arg)->copyWorkerLoop();
+        thread_terminate(current_thread());
     }
 
     void workerLoop() {
@@ -2347,77 +5057,119 @@ struct EncSession {
             IOLockLock(sink.lock);
             for (;;) {
                 if (stopping || sink.head != sink.tail) break;
-                if (jobHead != jobTail) {
-                    const EncJob job = jobQueue[jobTail % 32u];
-                    if (job.dataType == 6u || job.dataType == 8u) {
-                        // STOP (6) / COMPLETE (8): barrier until all in-flight frames complete
+                if (readyHead != readyTail) {
+                    const ReadyJob &peek = readyQueue[readyTail % 64u];
+                    if (peek.dataType == 6u || peek.dataType == 8u) {
                         bool anyPending = false;
                         for (const InFlight &f : inFlight) if (f.used) { anyPending = true; break; }
-                        if (!anyPending) {
-                            ++jobTail;
-                            IOLockUnlock(sink.lock);
-                            if (onNotify) onNotify(notifyCtx, 0u, job.dataType, job.ucIdx);
-                            IOLockLock(sink.lock);
-                            continue;
-                        }
-                    } else if (job.dataType == 7u) {
-                        // Find free OUTPUT slot
-                        unsigned outIdx = kOutputBuffers;
-                        for (unsigned i = 0; i < kOutputBuffers; ++i)
-                            if (!output[i].queued) { outIdx = i; break; }
-                        if (outIdx < kOutputBuffers) {
-                            ++jobTail;
-                            if (!hwStarted && !hwFailed && job.yuvValid) {
-                                IOLockUnlock(sink.lock);
-                                const bool is10 = (job.yuv.format == cc("x420") || job.yuv.format == cc("xf20") ||
-                                                   job.yuv.format == cc("p420") || job.yuv.format == cc("pf20"));
-                                (void)ensureHwStarted(uint32_t(job.yuv.plane[0].width),
-                                                      uint32_t(job.yuv.plane[0].height), is10);
-                                IOLockLock(sink.lock);
-                            }
-                            if (!hwStarted || !job.yuvValid) {
-                                IOLockUnlock(sink.lock);
-                                if (onNotify) onNotify(notifyCtx, 1u, 7u, job.ucIdx);
-                                IOLockLock(sink.lock);
-                                continue;
-                            }
-                            output[outIdx].queued = true;
+                        if (hwFailed && anyPending) {
+                            uint32_t failIdxs[32];
+                            unsigned failN = 0;
                             for (InFlight &f : inFlight) {
-                                if (!f.used) { f = {true, job.ucIdx, job.frameNum}; break; }
+                                if (f.used && failN < 32u) { failIdxs[failN++] = f.ucIdx; f.used = false; }
                             }
                             IOLockUnlock(sink.lock);
-
-                            const bool cpOk = copyYuvToOutput(job.yuv, output[outIdx]);
-                            int qr = -1;
-                            if (cpOk) {
-                                V4l2Buffer b = {};
-                                b.index = outIdx;
-                                b.type = TypeOutputMplane;
-                                b.sec = int64_t(job.ucIdx);
-                                b.plane.bytesused = stride * scanline * 3u / 2u;
-                                qr = queueMappedBuf(sink.device, sink.v4l2, b, output[outIdx]);
-                            }
+                            for (unsigned i = 0; i < failN; ++i)
+                                if (onNotify) onNotify(notifyCtx, 1u, 7u, failIdxs[i]);
                             IOLockLock(sink.lock);
-                            if (!cpOk || qr) {
-                                output[outIdx].queued = false;
-                                for (InFlight &f : inFlight) if (f.used && f.ucIdx == job.ucIdx) { f.used = false; break; }
-                                recordErr(97, qr, true);
+                            anyPending = false;
+                        }
+                        if (anyPending && hwStarted && !draining) {
+                            if (!drainWaitStartNs) drainWaitStartNs = nowNs();
+                            // Reset on each DQBUF capture completion; if Iris33 holds a final frame
+                            // >15ms (e.g. STAGE_2 tail), issue EncCmdStop to flush cleanly!
+                            if ((nowNs() - drainWaitStartNs) >= 15000000ULL) {
+                                draining = true;
+                                eosReceived = false;
+                                drainStartNs = nowNs();
                                 IOLockUnlock(sink.lock);
-                                if (onNotify) onNotify(notifyCtx, 1u, 7u, job.ucIdx);
+                                uint32_t cmd[2] = {EncCmdStop, 0};
+                                (void)ioctl(IocEncoderCmd, cmd, sizeof cmd, 0);
                                 IOLockLock(sink.lock);
                             }
+                        }
+                        const bool drainTimedOut = draining && (eosReceived || (nowNs() - drainStartNs) > 1000000000ULL);
+                        if (!anyPending || drainTimedOut) {
+                            const ReadyJob doneJob = readyQueue[readyTail++ % 64u];
+                            IOLockWakeup(sink.lock, &copyWake, false);
+                            const bool wasDraining = draining;
+                            draining = false;
+                            eosReceived = false;
+                            drainWaitStartNs = 0;
+                            if (drainTimedOut && anyPending) {
+                                uint32_t staleIdxs[32];
+                                unsigned staleN = 0;
+                                for (InFlight &f : inFlight) {
+                                    if (f.used && staleN < 32u) { staleIdxs[staleN++] = f.ucIdx; f.used = false; }
+                                }
+                                IOLockUnlock(sink.lock);
+                                for (unsigned i = 0; i < staleN; ++i)
+                                    if (onNotify) onNotify(notifyCtx, 1u, 7u, staleIdxs[i]);
+                                IOLockLock(sink.lock);
+                            }
+                            IOLockUnlock(sink.lock);
+                            if (wasDraining && doneJob.dataType == 8u && hwStarted && !hwFailed) {
+                                uint32_t cmd[2] = {EncCmdStart, 0};
+                                (void)ioctl(IocEncoderCmd, cmd, sizeof cmd, 0);
+                            }
+                            if (onNotify) onNotify(notifyCtx, 0u, doneJob.dataType, doneJob.ucIdx);
+                            IOLockLock(sink.lock);
                             continue;
                         }
-                    } else {
-                        ++jobTail;
+                    } else if (peek.dataType == 7u) {
+                        const ReadyJob rj = readyQueue[readyTail++ % 64u];
+                        IOLockWakeup(sink.lock, &copyWake, false);
+                        if (!rj.prepOk || rj.outIdx >= outCount) {
+                            IOLockUnlock(sink.lock);
+                            if (onNotify) onNotify(notifyCtx, 1u, 7u, rj.ucIdx);
+                            IOLockLock(sink.lock);
+                            continue;
+                        }
+                        for (InFlight &f : inFlight) {
+                            if (!f.used) { f = {true, rj.ucIdx, rj.frameNum}; break; }
+                        }
                         IOLockUnlock(sink.lock);
-                        if (onNotify) onNotify(notifyCtx, 0u, job.dataType, job.ucIdx);
+
+                        if (rj.forceKey) {
+                            uint32_t ctrl[2] = {CidEncForceKeyFrame, 1u};
+                            (void)ioctl(IocSCtrl, ctrl, sizeof ctrl, sizeof ctrl);
+                        }
+
+                        MappedBuf &slot = output[rj.outIdx];
+                        V4l2Buffer b = {};
+                        b.index = rj.outIdx;
+                        b.type = TypeOutputMplane;
+                        b.sec = int64_t(rj.ucIdx);
+                        b.plane.bytesused = rj.bytesUsed;
+                        const int qr = queueMappedBuf(sink.device, sink.v4l2, b, slot);
+                        if (!qr && rj.usedZeroCopy) {
+                            __atomic_fetch_add(&qcom_iris_apple_video_stats[12], 1, __ATOMIC_RELAXED);
+                        }
+
+                        IOLockLock(sink.lock);
+                        if (qr) {
+                            slot.queued = false;
+                            if (slot.pinnedMap) { slot.pinnedMap->release(); slot.pinnedMap = nullptr; }
+                            if (slot.extComp) { slot.extComp->complete(); slot.extComp->release(); slot.extComp = nullptr; }
+                            for (InFlight &f : inFlight) if (f.used && f.ucIdx == rj.ucIdx) { f.used = false; break; }
+                            IOLockWakeup(sink.lock, &copyWake, false);
+                            recordErr(97, qr, true);
+                            IOLockUnlock(sink.lock);
+                            if (onNotify) onNotify(notifyCtx, 1u, 7u, rj.ucIdx);
+                            IOLockLock(sink.lock);
+                        }
+                        continue;
+                    } else {
+                        const ReadyJob miscJob = readyQueue[readyTail++ % 64u];
+                        IOLockWakeup(sink.lock, &copyWake, false);
+                        IOLockUnlock(sink.lock);
+                        if (onNotify) onNotify(notifyCtx, 0u, miscJob.dataType, miscJob.ucIdx);
                         IOLockLock(sink.lock);
                         continue;
                     }
                 }
                 AbsoluteTime dl;
-                clock_interval_to_deadline(20, kMillisecondScale, &dl);
+                clock_interval_to_deadline(15, kMillisecondScale, &dl);
                 IOLockSleepDeadline(sink.lock, &sink.ring, dl, THREAD_UNINT);
             }
             if (stopping) {
@@ -2426,18 +5178,36 @@ struct EncSession {
                 IOLockUnlock(sink.lock);
                 return;
             }
-            const auto e = sink.ring[sink.tail++ % 64u];
+            const auto e = sink.ring[sink.tail++ % kSinkRingSize];
             IOLockUnlock(sink.lock);
 
-            if (e.kind == MediaEvtDqbuf && e.type == TypeOutputMplane && e.index < kOutputBuffers) {
+            if (e.kind == MediaEvtDqbuf && e.type == TypeOutputMplane && e.index < outCount) {
+                SurfaceMapRef *dropMap = nullptr;
+                IOMemoryDescriptor *dropComp = nullptr;
                 IOLockLock(sink.lock);
                 output[e.index].queued = false;
+                dropMap = output[e.index].pinnedMap;
+                output[e.index].pinnedMap = nullptr;
+                dropComp = output[e.index].extComp;
+                output[e.index].extComp = nullptr;
+                IOLockWakeup(sink.lock, &copyWake, false);
                 IOLockUnlock(sink.lock);
+                if (dropMap) dropMap->release();
+                if (dropComp) { dropComp->complete(); dropComp->release(); }
             } else if (e.kind == MediaEvtDqbuf && e.type == TypeCaptureMplane && e.index < captureCount) {
                 capture[e.index].queued = false;
-                if (e.bytesused && !(e.flags & BufFlagError))
+                if (e.bytesused || (e.flags & BufFlagError))
                     handleCodedCapture(e.index, e.bytesused, e.flags, e.sec);
+                if (e.flags & BufFlagLast) {
+                    IOLockLock(sink.lock);
+                    eosReceived = true;
+                    IOLockUnlock(sink.lock);
+                }
                 requeueCaptureSlot(e.index);
+            } else if (e.kind == MediaEvtEvent && e.type == EventEos) {
+                IOLockLock(sink.lock);
+                eosReceived = true;
+                IOLockUnlock(sink.lock);
             } else if (e.kind == MediaEvtError) {
                 recordErr(99, 0, true);
                 hwFailed = true;
@@ -2446,26 +5216,34 @@ struct EncSession {
     }
 
     static void workerEntry(void *arg, wait_result_t) {
-        thread_set_thread_name(current_thread(), "qcom-iris-ave");
+        thread_set_thread_name(current_thread(), "iris-ave-hw");
         static_cast<EncSession *>(arg)->workerLoop();
         thread_terminate(current_thread());
     }
 
     void teardown() {
-        if (sink.lock && workerRunning) {
+        if (sink.lock && (workerRunning || copyWorkerRunning)) {
             IOLockLock(sink.lock);
             stopping = true;
+            IOLockWakeup(sink.lock, &copyWake, false);
             IOLockWakeup(sink.lock, &sink.ring, false);
+            while (copyWorkerRunning) IOLockSleep(sink.lock, &copyWorkerRunning, THREAD_UNINT);
             while (workerRunning) IOLockSleep(sink.lock, &workerRunning, THREAD_UNINT);
             IOLockUnlock(sink.lock);
             stopping = false;
         }
+        while (jobTail != jobHead) {
+            EncJob &j = jobQueue[jobTail++ % 64u];
+            if (j.yuvMap) { j.yuvMap->release(); j.yuvMap = nullptr; }
+        }
+        readyHead = readyTail = 0;
+        memset(outCopying, 0, sizeof outCopying);
         if (sink.active) {
             uint32_t type = TypeOutputMplane;
             if (outputStreaming) (void)ioctl(IocStreamoff, &type, 4, 0);
             type = TypeCaptureMplane;
             if (captureStreaming) (void)ioctl(IocStreamoff, &type, 4, 0);
-            for (MappedBuf &m : output) unmapMappedBuf(m);
+            for (unsigned i = 0; i < kEncOutputBuffers; ++i) unmapMappedBuf(output[i]);
             for (unsigned i = 0; i < captureCount; ++i) unmapMappedBuf(capture[i]);
             unregisterSink(&sink);
             iris_media_close(sink.device, sink.v4l2);
@@ -2473,8 +5251,8 @@ struct EncSession {
         }
         releasePools();
         if (sink.lock) { IOLockFree(sink.lock); sink.lock = nullptr; }
-        outputStreaming = captureStreaming = hwStarted = hwFailed = false;
-        captureCount = 0;
+        outputStreaming = captureStreaming = hwStarted = hwFailed = draining = eosReceived = false;
+        outCount = captureCount = 0;
         vpsSize = spsSize = ppsSize = 0;
     }
 };
@@ -2532,21 +5310,6 @@ bool copyFromTask(task_t task, uint64_t userAddr, void *dst, uint32_t size) {
     md->release();
     return ok;
 }
-
-uint32_t rdU32(const uint8_t *p, uint32_t off) {
-    uint32_t v = 0;
-    memcpy(&v, p + off, 4);
-    return v;
-}
-
-uint64_t rdU64(const uint8_t *p, uint32_t off) {
-    uint64_t v = 0;
-    memcpy(&v, p + off, 8);
-    return v;
-}
-
-void wrU32(uint8_t *p, uint32_t off, uint32_t v) { memcpy(p + off, &v, 4); }
-void wrU64(uint8_t *p, uint32_t off, uint64_t v) { memcpy(p + off, &v, 8); }
 
 // Build exact 26C62 AppleAVD capability dictionary:
 // { "VTSupportedProfileArray": [profiles...],
@@ -2658,7 +5421,7 @@ constexpr unsigned kMaxAvdMappings = 256u;
 } // namespace
 
 // ============================================================================
-// True Native macOS 27.3 AppleAVD / AppleAVDUserClient (backed by Qcom Iris)
+// True Native macOS 27.3 AppleAVD / AppleAVDUserClient (backed by Qcom Iris33)
 // ============================================================================
 
 class AppleAVD : public IOService {
@@ -2671,6 +5434,8 @@ public:
         setProperty("HEVCSupported", kAvdSupportBitsIxora, 64);
         setProperty("H264DecoderCanDo444", kOSBooleanFalse);
         setProperty("H264DecoderCanDo422", kOSBooleanFalse);
+        setProperty("HEVCDecoderCanDo444", kOSBooleanFalse);
+        setProperty("HEVCDecoderCanDo422", kOSBooleanFalse);
         setProperty("H264DecoderSupportsTileDecode", kOSBooleanFalse);
         setProperty("HEVCCanDecodeTileToCanvas", kOSBooleanFalse);
 
@@ -2733,6 +5498,22 @@ class AppleAVDUserClient : public IOUserClient {
     AvdMapping *mappings = nullptr;
     uint64_t nextDva = 0x10000000ULL;
 
+    // Reusable per-client decode submission scratch buffers (eliminates 5 IOMalloc/IOFree pairs/frame)
+    IOLock *submitScratchLock = nullptr;
+    uint8_t *patchScratch = nullptr;
+    uint8_t *decBufScratch = nullptr;
+    uint32_t decBufScratchCap = 0;
+    HevcRewriteScratch *hevcScratch = nullptr;
+    uint8_t *rawInScratch = nullptr;
+    uint32_t rawInScratchCap = 0;
+
+    void freeSubmitScratchLocked() {
+        if (patchScratch) { IOFree(patchScratch, 256u * 48u); patchScratch = nullptr; }
+        if (decBufScratch) { IOFree(decBufScratch, decBufScratchCap); decBufScratch = nullptr; decBufScratchCap = 0; }
+        if (hevcScratch) { IOFree(hevcScratch, sizeof(HevcRewriteScratch)); hevcScratch = nullptr; }
+        if (rawInScratch) { IOFree(rawInScratch, rawInScratchCap); rawInScratch = nullptr; rawInScratchCap = 0; }
+    }
+
     static void onHwFrameComplete(void *ctx, uint32_t frameNum, int32_t status);
     void completeFrame(uint32_t frameNum, int32_t status);
     void teardownSessionLocked();
@@ -2759,10 +5540,11 @@ bool AppleAVDUserClient::initWithTask(task_t task, void *token, UInt32 type, OSD
     owner = task;
     pid = proc_selfpid();
     clientLock = IOLockAlloc();
+    submitScratchLock = IOLockAlloc();
     mappings = IONewData(AvdMapping, kMaxAvdMappings);
     if (mappings) memset(mappings, 0, sizeof(AvdMapping) * kMaxAvdMappings);
     avdTrace("AVD open pid=%d type=%u", pid, uint32_t(type));
-    return clientLock && mappings && surfCache.init(task, pid);
+    return clientLock && submitScratchLock && mappings && surfCache.init(task, pid);
 }
 
 bool AppleAVDUserClient::start(IOService *provider) {
@@ -2900,7 +5682,7 @@ IOReturn AppleAVDUserClient::handleMapMemory(const uint8_t *in, uint32_t inSz, u
     memset(out, 0, 0xb0u);
     outSz = 0xb0u;
 
-    // Exact 26C62 _sAppleAVDMapMemoryIn layout (macOS 27.3 / 26C62):
+    // Exact 26C62 _sAppleAVDMapMemoryIn layout (verified against kc-avd-map.asm + live v580 trace):
     // +0x00: uint32_t iosid (0 or 0xffffffff for non-IOSurface user VA)
     // +0x08: uint64_t argSize (or 1 for IOSurface)
     // +0x10: uint32_t memType (0=surface/input, 1=cmd/patch)
@@ -2915,6 +5697,9 @@ IOReturn AppleAVDUserClient::handleMapMemory(const uint8_t *in, uint32_t inSz, u
     const uint64_t actualSize = rdU64(in, 0x20);
     const uint64_t effSize = actualSize ? actualSize : argSize;
     const bool isSurface = (iosid != 0u && iosid != 0xffffffffu && mapType == 3u);
+    SurfaceView sv = {};
+    const bool svOk = isSurface && surfCache.lookup(iosid, sv, false);
+    const uint64_t mappedSize = (svOk && sv.size) ? sv.size : effSize;
 
     IOLockLock(clientLock);
     int found = -1;
@@ -2943,25 +5728,51 @@ IOReturn AppleAVDUserClient::handleMapMemory(const uint8_t *in, uint32_t inSz, u
         m.userVA = userVA;
         m.memType = memType;
         m.mapType = mapType;
-        m.size = effSize;
+        m.size = mappedSize;
         m.offset = 0;
         m.dva = nextDva;
-        nextDva += ((effSize ? effSize : 0x100000ULL) + 0xFFFFFULL) & ~0xFFFFFULL;
+        nextDva += ((mappedSize ? mappedSize : 0x100000ULL) + 0xFFFFFULL) & ~0xFFFFFULL;
         if (nextDva > 0xF0000000ULL) nextDva = 0x10000000ULL;
+    } else if (svOk && sv.size && m.size <= 1ULL) {
+        m.size = sv.size;
     }
 
-    // Exact 26C62 _avd_client_mem_info (0xb0 bytes, verified against lookupMapping & translateToKVA):
+    // Exact 26C62 _avd_client_mem_info (0xb0 bytes, verified against AppleAVD + AppleVideoDecoder):
     // +0x00: uint64_t userVA (echoed back by AppleVideoDecoder into submitDecodeCMD!)
     // +0x08..+0x27: scrubbed kernel pointers (0)
-    // +0x2c: uint32_t size
-    // +0x94: uint32_t surfaceSizeOrId
+    // +0x2c/+0x30: uint32_t size / size2
+    // +0x34..+0x3c: uint32_t planeOffset[3]      (IOSurface::getPlaneOffset)
+    // +0x4c..+0x54: uint32_t planeBytesPerRow[3] (IOSurface::getPlaneBytesPerRow; used by calcLumaChromaTileOffset)
+    // +0x64..+0x6c: uint32_t planeWidth[3]       (IOSurface::getPlaneWidth)
+    // +0x70..+0x78: uint32_t planeHeight[3]      (IOSurface::getPlaneHeight)
+    // +0x7c..+0x84: uint32_t planeSize[3]        (IOSurface::getPlaneSize)
+    // +0x94: uint32_t pixelFormat                (IOSurface::getPixelFormat)
     // +0x98: uint32_t iosid
     // +0x9c: uint32_t avdsmID (0)
+    // +0xa0: uint8_t isCompressed (0 = uncompressed linear)
     // +0xa4: uint32_t memType
     // +0xa8: uint32_t mapType
     wrU64(out, 0x00, m.userVA);
     wrU32(out, 0x2c, uint32_t(m.size));
-    wrU32(out, 0x94, isSurface ? iosid : 0u);
+    wrU32(out, 0x30, uint32_t(m.size));
+    if (svOk) {
+        const uint32_t pCount = sv.planes >= 2u ? 2u : 1u;
+        for (uint32_t p = 0; p < pCount; ++p) {
+            const uint64_t pOff = sv.plane[p].offset;
+            const uint64_t pEnd = (p + 1u < pCount && sv.plane[p + 1u].offset > pOff)
+                ? sv.plane[p + 1u].offset
+                : sv.size;
+            const uint64_t pSz = (pEnd > pOff) ? (pEnd - pOff) : 0ULL;
+            wrU32(out, 0x34u + p * 4u, uint32_t(pOff));
+            wrU32(out, 0x4cu + p * 4u, uint32_t(sv.plane[p].bytesPerRow));
+            wrU32(out, 0x64u + p * 4u, uint32_t(sv.plane[p].width));
+            wrU32(out, 0x70u + p * 4u, uint32_t(sv.plane[p].height));
+            wrU32(out, 0x7cu + p * 4u, uint32_t(pSz));
+        }
+        wrU32(out, 0x94, sv.format);
+    } else {
+        wrU32(out, 0x94, 0u);
+    }
     wrU32(out, 0x98, m.iosid);
     wrU32(out, 0x9c, 0u);
     wrU32(out, 0xa4, m.memType);
@@ -2971,8 +5782,9 @@ IOReturn AppleAVDUserClient::handleMapMemory(const uint8_t *in, uint32_t inSz, u
     IOLockUnlock(clientLock);
 
     if (tc <= 12u) {
-        avdTrace("AVD map[%u] pid=%d ios=%u va=0x%llx memT=%u mapT=%u sz=0x%llx",
-                 tc, pid, iosid, userVA, memType, mapType, effSize);
+        avdTrace("AVD map[%u] pid=%d ios=%u va=0x%llx memT=%u mapT=%u sz=0x%llx sv=%d bpr=%llu/%llu uvOff=%llu",
+                 tc, pid, iosid, userVA, memType, mapType, mappedSize, svOk ? 1 : 0,
+                 sv.plane[0].bytesPerRow, sv.plane[1].bytesPerRow, sv.plane[1].offset);
     }
     return kIOReturnSuccess;
 }
@@ -3029,16 +5841,29 @@ IOReturn AppleAVDUserClient::handleSubmitDecode(const uint8_t *in, uint32_t inSz
     uint32_t reconIosid = 0, reconFallback = 0;
     uint32_t slice0DataOff = 0;
     bool haveSlice0Off = false;
+    uint64_t hevcCurKeyA = 0, hevcCurKeyB = 0, hevcCurColMvKey = 0;
+    uint64_t hevcRefKeyA[8] = {}, hevcRefKeyB[8] = {};
+    uint32_t hevcSliceDataOff[8] = {};
+    bool hevcHaveSliceOff[8] = {};
+    bool hevcHaveSliceOffD20[8] = {};
+    uint32_t hevcSliceOffD28[8] = {};
+    uint64_t hevcSliceColMvKey[8] = {};
     const uint32_t dispOff1  = (codec == 1u) ? 0x168u : (codec == 4u) ? 0x354u : 0x1a8u;
     const uint32_t dispOff2  = (codec == 1u) ? 0x16cu : (codec == 4u) ? 0x360u : 0x1acu;
     const uint32_t reconOff1 = (codec == 1u) ? 0x120u : (codec == 4u) ? 0x334u : 0x160u;
     const uint32_t reconOff2 = (codec == 1u) ? 0x128u : (codec == 4u) ? 0x344u : 0x168u;
     const uint32_t sliceOffCmd = (codec == 1u) ? 0xc54u : (codec == 2u) ? 0xd20u : 0xffffffffu;
+    struct SurfPatchRec { uint32_t ios, cmdOff, addend, shift; };
+    SurfPatchRec dispPatches[16] = {};
+    SurfPatchRec reconPatches[16] = {};
+    uint32_t dispPatchN = 0, reconPatchN = 0;
 
     const uint32_t scanN = numPatches < 256u ? numPatches : 256u;
     if (scanN > 0u && patchListVA > 0x10000ULL) {
         const uint32_t pBytes = scanN * 48u;
-        uint8_t *pBuf = static_cast<uint8_t *>(IOMalloc(pBytes));
+        IOLockLock(submitScratchLock);
+        if (!patchScratch) patchScratch = static_cast<uint8_t *>(IOMalloc(256u * 48u));
+        uint8_t *pBuf = patchScratch;
         if (pBuf) {
             if (copyFromTask(owner, patchListVA, pBuf, pBytes)) {
                 for (uint32_t p = 0; p < scanN; ++p) {
@@ -3049,9 +5874,11 @@ IOReturn AppleAVDUserClient::handleSubmitDecode(const uint8_t *in, uint32_t inSz
                     const uint32_t pShift = rdU32(pe, 32u);
                     if (pIos != 0u && pIos != 0xffffffffu) {
                         if (pShift == 6u) {
+                            if (dispPatchN < 16u) dispPatches[dispPatchN++] = {pIos, cmdOff, addend, pShift};
                             if ((cmdOff == dispOff1 || cmdOff == dispOff2) && (!dispIosid || addend == 0u)) dispIosid = pIos;
                             else if (!dispFallback) dispFallback = pIos;
                         } else if (pShift == 7u) {
+                            if (reconPatchN < 16u) reconPatches[reconPatchN++] = {pIos, cmdOff, addend, pShift};
                             if (cmdOff == reconOff1 && (!reconIosid || addend == 0u)) reconIosid = pIos;
                             else if (cmdOff == reconOff2 && !reconFallback) reconFallback = pIos;
                         }
@@ -3064,32 +5891,151 @@ IOReturn AppleAVDUserClient::handleSubmitDecode(const uint8_t *in, uint32_t inSz
                         slice0DataOff = addend;
                         haveSlice0Off = true;
                     }
+                    if (codec == 2u) {
+                        const uint64_t pKey = (pIos != 0u && pIos != 0xffffffffu)
+                            ? ((1ULL << 63) | uint64_t(pIos))
+                            : rdU64(pe, 0u);
+                        if (pKey) {
+                            if (pShift == 7u) {
+                                if (cmdOff == 0x14cu && !hevcCurKeyA) hevcCurKeyA = pKey;
+                                else if (cmdOff == 0x150u && !hevcCurKeyB) hevcCurKeyB = pKey;
+                                else if (cmdOff >= 0x17cu && cmdOff < 0x19cu && ((cmdOff - 0x17cu) & 3u) == 0u) {
+                                    const uint32_t ri = (cmdOff - 0x17cu) >> 2;
+                                    if (!hevcRefKeyA[ri]) hevcRefKeyA[ri] = pKey;
+                                } else if (cmdOff >= 0x19cu && cmdOff < 0x1bcu && ((cmdOff - 0x19cu) & 3u) == 0u) {
+                                    const uint32_t ri = (cmdOff - 0x19cu) >> 2;
+                                    if (!hevcRefKeyB[ri]) hevcRefKeyB[ri] = pKey;
+                                }
+                            } else if (pShift == 8u) {
+                                if (cmdOff == 0x140u && !hevcCurColMvKey) hevcCurColMvKey = pKey;
+                                else if (cmdOff >= 0xd1cu && ((cmdOff - 0xd1cu) % 0x170u) == 0u) {
+                                    const uint32_t si = (cmdOff - 0xd1cu) / 0x170u;
+                                    if (si < 8u && !hevcSliceColMvKey[si]) hevcSliceColMvKey[si] = pKey;
+                                }
+                            }
+                        }
+                        if (cmdOff >= 0xd20u && ((cmdOff - 0xd20u) % 0x170u) == 0u) {
+                            const uint32_t si = (cmdOff - 0xd20u) / 0x170u;
+                            if (si < 8u && !hevcHaveSliceOffD20[si]) {
+                                hevcSliceDataOff[si] = addend;
+                                hevcHaveSliceOff[si] = true;
+                                hevcHaveSliceOffD20[si] = true;
+                            }
+                        } else if (cmdOff >= 0xd28u && ((cmdOff - 0xd28u) % 0x170u) == 0u) {
+                            const uint32_t si = (cmdOff - 0xd28u) / 0x170u;
+                            if (si < 8u) {
+                                hevcSliceOffD28[si] = addend;
+                                if (!hevcHaveSliceOff[si]) {
+                                    hevcSliceDataOff[si] = addend;
+                                    hevcHaveSliceOff[si] = true;
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            IOFree(pBuf, pBytes);
         }
+        IOLockUnlock(submitScratchLock);
     }
     uint32_t targetIosid = dispIosid ? dispIosid : (dispFallback ? dispFallback : (reconIosid ? reconIosid : reconFallback));
 
-    // Pre-cache target IOSurface on the calling VTDecoderXPCService thread (current_task() == owner)
-    // so cross-process Mach-port lookup succeeds cleanly before the Iris worker copies pixels.
+    // Pre-cache target IOSurface mapping & physical anchor PA on the calling VTDecoderXPCService thread
+    // so both zero-copy direct capture and Phase 2 UBWC companion binding have O(1) lookup!
     SurfaceView preView = {};
+    uint64_t preAnchorPa = 0;
     bool preOk = false;
     if (targetIosid) {
-        preOk = surfCache.lookup(targetIosid, preView, false);
+        SurfaceMapRef *preMap = nullptr;
+        preOk = surfCache.lookupMapped(targetIosid, preView, preMap, false);
+        if (preMap) {
+            preAnchorPa = preMap->pa0;
+            preMap->release();
+        } else if (!preOk) {
+            preOk = surfCache.lookup(targetIosid, preView, false);
+        }
         if (!preOk && tc <= 4u) {
             avdTrace("AVD pre-miss pid=%d disp=%u/%u recon=%u/%u tgt=%u codec=%u",
                      pid, dispIosid, dispFallback, reconIosid, reconFallback, targetIosid, codec);
         }
     }
 
-    // 2. If no compressed payload, complete immediately (keep AV1 show_existing_frame OBUs so Iris outputs them!)
+    // Resolve per-frame Y/UV byte addends for targetIosid (supports CMPhoto HEIC tile-to-canvas).
+    uint64_t frameYOff = preOk ? preView.plane[0].offset : 0ULL;
+    uint64_t frameUVOff = (preOk && preView.planes >= 2u) ? preView.plane[1].offset : 0ULL;
+    bool frameHasTileOff = false;
+    uint32_t dbgP0Cmd = 0, dbgP0Sh = 0, dbgP0Add = 0;
+    uint32_t dbgP1Cmd = 0, dbgP1Sh = 0, dbgP1Add = 0;
+    if (preOk && preView.planes == 2u && targetIosid && (dispPatchN > 0u || reconPatchN > 0u)) {
+        bool hasShift6 = false;
+        for (uint32_t i = 0; i < dispPatchN; ++i) {
+            if (dispPatches[i].ios == targetIosid) { hasShift6 = true; break; }
+        }
+        const SurfPatchRec *arr = hasShift6 ? dispPatches : reconPatches;
+        const uint32_t arrN = hasShift6 ? dispPatchN : reconPatchN;
+        bool gotY = false, gotUV = false;
+        uint64_t candY = preView.plane[0].offset;
+        uint64_t candUV = preView.plane[1].offset;
+        for (uint32_t i = 0; i < arrN; ++i) {
+            const SurfPatchRec &sp = arr[i];
+            if (sp.ios != targetIosid) continue;
+            const uint64_t add = sp.addend;
+            if (add >= preView.plane[0].offset && add < preView.plane[1].offset) {
+                if (!gotY || (candY == preView.plane[0].offset && add > preView.plane[0].offset)) {
+                    candY = add; gotY = true;
+                    dbgP0Cmd = sp.cmdOff; dbgP0Sh = sp.shift; dbgP0Add = sp.addend;
+                }
+            } else if (add >= preView.plane[1].offset && add < preView.size) {
+                if (!gotUV || (candUV == preView.plane[1].offset && add > preView.plane[1].offset)) {
+                    candUV = add; gotUV = true;
+                    dbgP1Cmd = sp.cmdOff; dbgP1Sh = sp.shift; dbgP1Add = sp.addend;
+                }
+            }
+        }
+        if (gotY && !gotUV && candY > preView.plane[0].offset && preView.plane[0].bytesPerRow > 0ULL) {
+            const uint64_t yRel = candY - preView.plane[0].offset;
+            const uint64_t yBpr = preView.plane[0].bytesPerRow;
+            const uint64_t uvBpr = preView.plane[1].bytesPerRow ? preView.plane[1].bytesPerRow : yBpr;
+            const uint64_t tileY = yRel / yBpr;
+            const uint64_t tileXBytes = yRel % yBpr;
+            // For 4:2:0 semi-planar ('420f'/'420v'/'x420'/'xf20'/'p420'/'pf20'), UV shares the same
+            // horizontal byte offset per luma-column pair and half the vertical rows (tileY / 2).
+            const uint64_t derivedUV = preView.plane[1].offset + (tileY / 2ULL) * uvBpr + tileXBytes;
+            if (tileXBytes < uvBpr && derivedUV >= preView.plane[1].offset && derivedUV < preView.size) {
+                candUV = derivedUV;
+                gotUV = true;
+            }
+        }
+        if (gotY && gotUV && (candY > preView.plane[0].offset || candUV > preView.plane[1].offset)) {
+            frameYOff = candY;
+            frameUVOff = candUV;
+            frameHasTileOff = true;
+        }
+    }
+
+    // Reject non-4:2:0 target IOSurface formats (e.g. 4:4:4 '444f'/'444v', 4:2:2 '422f'/'422v',
+    // monochrome 'L008'/'L010') BEFORE opening Iris33: Qualcomm Iris33 HW decoder only supports
+    // 4:2:0 (chroma_format_idc==1), and feeding 4:4:4 triggers HFI 0x4000008 / SMMU fault.
+    // Completing with 0x13c lets VideoToolbox cleanly fall back to its software decoder.
+    if (preOk && (preView.format == cc("444f") || preView.format == cc("444v") ||
+                  preView.format == cc("422f") || preView.format == cc("422v") ||
+                  preView.format == cc("L008") || preView.format == cc("L010") ||
+                  preView.format == cc("y416") || preView.format == cc("v408") ||
+                  preView.format == cc("2vuy") || preView.format == cc("yuvs"))) {
+        if (tc <= 4u) {
+            avdTrace("AVD reject-fmt[%u] pid=%d c=%u fn=%u fmt=0x%x %ux%u",
+                     tc, pid, codec, frameNum, preView.format, curW, curH);
+        }
+        completeFrame(frameNum, 0x13c);
+        return kIOReturnSuccess;
+    }
+
+    // 2. If no compressed payload, complete immediately (keep AV1 show_existing_frame OBUs so Iris33 outputs them!)
     if (!inDataSz || inDataSz > kDecOutputBytes || inBufVA <= 0x10000ULL) {
         completeFrame(frameNum, 0);
         return kIOReturnSuccess;
     }
 
-    // 3. Lazily open Qualcomm Iris hardware decoder session
+    // 3. Lazily open Qualcomm Iris33 hardware decoder session
     if (!hw) {
         AvdIrisDec *newHw = new AvdIrisDec();
         if (newHw && newHw->open(owner, &surfCache, codec, curW, curH, onHwFrameComplete, this)) {
@@ -3109,29 +6055,48 @@ IOReturn AppleAVDUserClient::handleSubmitDecode(const uint8_t *in, uint32_t inSz
         completeFrame(frameNum, 0);
         return kIOReturnSuccess;
     }
-
-    // 4. Copy raw compressed frame from client inputBuffer
-    uint8_t *rawIn = static_cast<uint8_t *>(IOMalloc(inDataSz));
-    if (!rawIn || !copyFromTask(owner, inBufVA + inOff, rawIn, inDataSz)) {
-        if (rawIn) IOFree(rawIn, inDataSz);
-        completeFrame(frameNum, 0);
+    if (hw->unsupportedStream) {
+        completeFrame(frameNum, 0x13c);
         return kIOReturnSuccess;
     }
 
-    // 5. Build codec-specific hardware bitstream for Qualcomm Iris
-    const uint32_t outCap = inDataSz + 1024u;
+    // 4. Copy raw compressed frame from client inputBuffer into reusable per-client scratch
+    struct ScopedScratchLock {
+        IOLock *l;
+        explicit ScopedScratchLock(IOLock *lk) : l(lk) { if (l) IOLockLock(l); }
+        ~ScopedScratchLock() { if (l) IOLockUnlock(l); }
+    };
+    const uint32_t outCap = inDataSz + ((codec == 2u) ? 4096u : 1024u);
     uint8_t *hwBuf = static_cast<uint8_t *>(IOMalloc(outCap));
     if (!hwBuf) {
-        IOFree(rawIn, inDataSz);
         completeFrame(frameNum, 0);
         return kIOReturnSuccess;
     }
     uint32_t hwLen = 0;
+    bool isIdrFrame = false;
+
+    {
+        ScopedScratchLock scratchGuard(submitScratchLock);
+        if (inDataSz > rawInScratchCap) {
+            if (rawInScratch) { IOFree(rawInScratch, rawInScratchCap); rawInScratch = nullptr; rawInScratchCap = 0; }
+            const uint32_t newCap = (inDataSz + 65535u) & ~65535u;
+            rawInScratch = static_cast<uint8_t *>(IOMalloc(newCap));
+            if (rawInScratch) rawInScratchCap = newCap;
+        }
+        uint8_t *rawIn = rawInScratch;
+        if (!rawIn || !copyFromTask(owner, inBufVA + inOff, rawIn, inDataSz)) {
+            IOFree(hwBuf, outCap);
+            completeFrame(frameNum, 0);
+            return kIOReturnSuccess;
+        }
+
+        // 5. Build codec-specific hardware bitstream for Qualcomm Iris33
 
     if (codec == 3u) {
-        // VP9: raw compressed frame straight to Iris
+        // VP9: raw compressed frame straight to Iris33!
         memcpy(hwBuf, rawIn, inDataSz);
         hwLen = inDataSz;
+        if (inDataSz >= 1u && ((rawIn[0] & 0x04u) == 0u)) isIdrFrame = true;
     } else if (codec == 4u) {
         // AV1: scan OBUs, cache & parse Sequence Header, track 8 reference slots for show_existing_frame,
         // and prepend Temporal Delimiter (12 00) if missing.
@@ -3242,11 +6207,17 @@ IOReturn AppleAVDUserClient::handleSubmitDecode(const uint8_t *in, uint32_t inSz
                         const uint32_t slotIdx = br.getBits(3u);
                         if (!br.err && slotIdx < 8u && hw->av1SlotIosid[slotIdx] != 0u) {
                             targetIosid = hw->av1SlotIosid[slotIdx];
-                            preOk = surfCache.lookup(targetIosid, preView, false);
+                            SurfaceMapRef *sm = nullptr;
+                            preOk = surfCache.lookupMapped(targetIosid, preView, sm, false);
+                            if (sm) { preAnchorPa = sm->pa0; sm->release(); }
+                            frameYOff = preOk ? preView.plane[0].offset : 0ULL;
+                            frameUVOff = (preOk && preView.planes >= 2u) ? preView.plane[1].offset : 0ULL;
+                            frameHasTileOff = false;
                         }
                     } else {
                         const uint32_t fType = br.getBits(2u);
                         const uint32_t showFrame = br.getBits(1u);
+                        if (fType == 0u) isIdrFrame = true;
                         const bool isIntraOnly = (fType == 0u || fType == 2u);
                         uint32_t refreshFlags = 0u;
                         if (fType == 0u && showFrame) {
@@ -3287,21 +6258,18 @@ IOReturn AppleAVDUserClient::handleSubmitDecode(const uint8_t *in, uint32_t inSz
         hwLen += inDataSz;
         hw->paramSetsSent = true;
     } else if (codec == 1u || codec == 2u) {
-        // H.264 / HEVC: convert 4-byte BE length-prefixed AVCC/HVCC NALUs to Annex-B,
-        // and synthesize Annex-B SPS+PPS (and VPS for HEVC) from AppleVideoDecoder decodeBuffer!
-        uint8_t *annexB = static_cast<uint8_t *>(IOMalloc(inDataSz + 256u));
-        uint32_t annexLen = 0;
+        // H.264 / HEVC: 0-copy header scan over 4-byte BE length-prefixed AVCC/HVCC NALUs;
+        // build Annex-B lazily directly into hwBuf ONLY when HEVC slice rewrite did not run!
         uint32_t firstVclOff = 0, firstVclLen = 0, firstVclType = 0;
         bool foundVcl = false;
         bool hasInbandSps = false;
 
-        if (annexB) {
+        {
             uint32_t pos = 0;
             while (pos + 4u <= inDataSz) {
                 const uint32_t nlen = rdBE32(rawIn + pos);
                 pos += 4u;
                 if (nlen == 0u || nlen > inDataSz - pos) break;
-                if (annexLen + 4u + nlen > inDataSz + 256u) break;
                 const uint8_t b0 = rawIn[pos];
                 const uint32_t nt = (codec == 1u) ? (b0 & 0x1fu) : ((b0 >> 1) & 0x3fu);
                 if (codec == 1u && nt == 7u) hasInbandSps = true;
@@ -3315,16 +6283,38 @@ IOReturn AppleAVDUserClient::handleSubmitDecode(const uint8_t *in, uint32_t inSz
                         firstVclType = nt;
                     }
                 }
-                annexB[annexLen++] = 0; annexB[annexLen++] = 0; annexB[annexLen++] = 0; annexB[annexLen++] = 1;
-                memcpy(annexB + annexLen, rawIn + pos, nlen);
-                annexLen += nlen;
                 pos += nlen;
             }
         }
 
+        auto ensureDecBufScratch = [&](uint32_t need) -> uint8_t * {
+            if (need > decBufScratchCap) {
+                if (decBufScratch) { IOFree(decBufScratch, decBufScratchCap); decBufScratch = nullptr; decBufScratchCap = 0; }
+                const uint32_t nc = (need + 4095u) & ~4095u;
+                decBufScratch = static_cast<uint8_t *>(IOMalloc(nc));
+                if (decBufScratch) decBufScratchCap = nc;
+            }
+            return decBufScratch;
+        };
+
+        auto emitRawInAsAnnexB = [&](uint8_t *dst, uint32_t cap) -> uint32_t {
+            uint32_t pos = 0, outN = 0;
+            while (pos + 4u <= inDataSz) {
+                const uint32_t nlen = rdBE32(rawIn + pos);
+                pos += 4u;
+                if (nlen == 0u || nlen > inDataSz - pos) break;
+                if (outN + 4u + nlen > cap) break;
+                dst[outN++] = 0; dst[outN++] = 0; dst[outN++] = 0; dst[outN++] = 1;
+                memcpy(dst + outN, rawIn + pos, nlen);
+                outN += nlen;
+                pos += nlen;
+            }
+            return outN;
+        };
+
         // Synthesize parameter sets from decodeBuffer on first frame (or IDR if not yet sent)
         if (!hasInbandSps && !hw->paramSetsSent && decBufVA > 0x10000ULL && decBufSz >= 0xe00u) {
-            uint8_t *db = static_cast<uint8_t *>(IOMalloc(0xe00u));
+            uint8_t *db = ensureDecBufScratch(0xe00u);
             if (db && copyFromTask(owner, decBufVA, db, 0xe00u)) {
                 if (codec == 1u) {
                     AvcSynthParams &p = hw->avcParams;
@@ -3384,27 +6374,53 @@ IOReturn AppleAVDUserClient::handleSubmitDecode(const uint8_t *in, uint32_t inSz
                     }
                     p.valid = true;
                     p.interVerified = false;
-                    if (annexB && annexLen > 0u && annexLen <= 512u * 1024u && hw->avcCandCount > 1u) {
+                    if (inDataSz > 0u && inDataSz + 256u <= 512u * 1024u && hw->avcCandCount > 1u) {
                         if (hw->avcIdrAnnexB) { IOFree(hw->avcIdrAnnexB, hw->avcIdrAnnexBLen); hw->avcIdrAnnexB = nullptr; hw->avcIdrAnnexBLen = 0; }
-                        hw->avcIdrAnnexB = static_cast<uint8_t *>(IOMalloc(annexLen));
-                        if (hw->avcIdrAnnexB) {
-                            memcpy(hw->avcIdrAnnexB, annexB, annexLen);
-                            hw->avcIdrAnnexBLen = annexLen;
+                        uint32_t idrLen = 0, pPos = 0;
+                        while (pPos + 4u <= inDataSz) {
+                            const uint32_t nl = rdBE32(rawIn + pPos);
+                            pPos += 4u;
+                            if (nl == 0u || nl > inDataSz - pPos) break;
+                            idrLen += 4u + nl;
+                            pPos += nl;
+                        }
+                        if (idrLen > 0u && idrLen <= 512u * 1024u) {
+                            uint8_t *idrBuf = static_cast<uint8_t *>(IOMalloc(idrLen));
+                            if (idrBuf) {
+                                const uint32_t written = emitRawInAsAnnexB(idrBuf, idrLen);
+                                if (written == idrLen) {
+                                    hw->avcIdrAnnexB = idrBuf;
+                                    hw->avcIdrAnnexBLen = idrLen;
+                                } else {
+                                    IOFree(idrBuf, idrLen);
+                                }
+                            }
                         }
                     }
-                    const uint32_t psLen = packH264ParamSets(p, hwBuf, outCap);
-                    if (psLen) {
-                        hwLen += psLen;
-                        hw->paramSetsSent = true;
+                    if (p.chromaFmt != 1u) {
+                        hw->unsupportedStream = true;
+                        avdTrace("AVD H264 reject non-420 pid=%d cf=%u %ux%u",
+                                 pid, p.chromaFmt, p.mbW * 16u, p.mbH * 16u);
+                    } else {
+                        const uint32_t psLen = packH264ParamSets(p, hwBuf, outCap);
+                        if (psLen) {
+                            hwLen += psLen;
+                            hw->paramSetsSent = true;
+                            hw->cacheParamSets(hwBuf, psLen);
+                        }
+                        avdTrace("AVD H264 synth sol=%d(n=%u) %ux%u crop=%ux%u cf=%u cab=%u 8x8=%u fn=%u pocT=%u poc=%u bf=%u deb=%u wp=%u q=%d ps=%u",
+                                 solved ? 1 : 0, hw->avcCandCount, p.mbW * 16u, p.mbH * 16u, p.cropW, p.cropH,
+                                 p.chromaFmt, p.cabac, p.transform8x8, p.log2MaxFnM4, p.pocType, p.log2MaxPocM4,
+                                 p.bottomFieldPocPresent, p.deblockCtrlPresent, p.weightedPred, p.picInitQpM26, psLen);
                     }
-                    avdTrace("AVD H264 synth sol=%d(n=%u) %ux%u crop=%ux%u cab=%u 8x8=%u fn=%u pocT=%u poc=%u bf=%u deb=%u wp=%u q=%d ps=%u",
-                             solved ? 1 : 0, hw->avcCandCount, p.mbW * 16u, p.mbH * 16u, p.cropW, p.cropH,
-                             p.cabac, p.transform8x8, p.log2MaxFnM4, p.pocType, p.log2MaxPocM4,
-                             p.bottomFieldPocPresent, p.deblockCtrlPresent, p.weightedPred, p.picInitQpM26, psLen);
                 } else {
+                    // Canonical HEVC SPS/PPS synthesis paired with per-slice header rewriting from decBuf.
+                    // This completely eliminates SPS/PPS mismatches (log2_max_pic_order_cnt_lsb_minus4,
+                    // num_short_term_ref_pic_sets, l0/l1 defaults, temporal_mvp, sao, deblock, initQp).
                     HevcSynthParams &p = hw->hevcParams;
                     const uint32_t w34 = rdU32(db, 0x34u);
                     const uint32_t w38 = rdU32(db, 0x38u);
+                    const uint32_t w3c = rdU32(db, 0x3cu);
                     const uint32_t w40 = rdU32(db, 0x40u);
                     const uint32_t w60 = rdU32(db, 0x60u);
                     const uint32_t w68 = rdU32(db, 0x68u);
@@ -3413,8 +6429,8 @@ IOReturn AppleAVDUserClient::handleSubmitDecode(const uint8_t *in, uint32_t inSz
                     const uint8_t *sl = db + 0xbccu;
                     const uint32_t s04 = rdU32(sl, 0x04u);
                     const uint32_t s84 = rdU32(sl, 0x84u);
-                    const uint32_t s148 = rdU32(sl, 0x148u);
                     const uint32_t s14c = rdU32(sl, 0x14cu);
+                    const uint32_t st0 = (s04 >> 16) & 3u;
 
                     p.codedW = ((w34 & 0x1fffu) + 1u) * 8u;
                     p.codedH = (((w34 >> 16) & 0x1fffu) + 1u) * 8u;
@@ -3431,22 +6447,23 @@ IOReturn AppleAVDUserClient::handleSubmitDecode(const uint8_t *in, uint32_t inSz
                     p.bdLuma = (w38 >> 19) & 0xfu;
                     p.sepPlane = (w38 >> 23) & 1u;
                     p.chromaFmt = (w38 >> 24) & 3u;
+                    p.pcm = (w3c >> 12) & 1u;
+                    if (p.pcm) {
+                        const uint32_t pcmMaxM3 = w3c & 3u;
+                        p.pcmLog2MinM3 = (w3c >> 2) & 3u;
+                        p.pcmLog2Diff = pcmMaxM3 >= p.pcmLog2MinM3 ? (pcmMaxM3 - p.pcmLog2MinM3) : 0u;
+                        p.pcmBdChroma = (w3c >> 4) & 0xfu;
+                        p.pcmBdLuma = (w3c >> 8) & 0xfu;
+                        p.pcmLoopFilterDis = (s14c >> 19) & 1u;
+                    }
                     p.strongIntra = (w40 >> 9) & 1u;
                     p.cropW = (w60 & 0xffffu) + 1u;
                     p.cropH = (w60 >> 16) + 1u;
-                    // Exact HEVC PPS/SPS bitfields verified in AppleVideoDecoder.arm64e (0x13024c..0x13030c):
-                    //   w68[11:9]  = log2_parallel_merge_level_minus2
-                    //   w68[12]    = entropy_coding_sync_enabled_flag (WPP)
-                    //   w68[13]    = tiles_enabled_flag
-                    //   w68[14]    = transquant_bypass_enabled_flag
-                    //   w68[16:15] = log2CtbM3 - diff_cu_qp_delta_depth
-                    //   w68[17]    = cu_qp_delta_enabled_flag
-                    //   w68[18]    = transform_skip_enabled_flag
-                    //   w68[19]    = constrained_intra_pred_flag
-                    //   w68[20]    = sign_data_hiding_enabled_flag
-                    //   w68[21]    = sps_temporal_mvp_enabled_flag
-                    //   w6c[4:0]   = pps_cr_qp_offset, w6c[9:5] = pps_cb_qp_offset
-                    p.log2ParallelMergeM2 = (w68 >> 9) & 7u;
+                    const uint32_t rawLpm = (w68 >> 9) & 7u;
+                    const uint32_t maxLpmM2 = log2CtbM3 + 1u; // H.265 §7.4.3.3.1: <= CtbLog2SizeY - 2
+                    p.log2ParallelMergeM2 = (rawLpm > maxLpmM2)
+                        ? ((rawLpm >= 2u && rawLpm - 2u <= maxLpmM2) ? (rawLpm - 2u) : maxLpmM2)
+                        : rawLpm;
                     p.wpp = (w68 >> 12) & 1u;
                     p.tilesEn = (w68 >> 13) & 1u;
                     p.transquantBypass = (w68 >> 14) & 1u;
@@ -3457,74 +6474,81 @@ IOReturn AppleAVDUserClient::handleSubmitDecode(const uint8_t *in, uint32_t inSz
                     p.transformSkip = (w68 >> 18) & 1u;
                     p.constrainedIntra = (w68 >> 19) & 1u;
                     p.signDataHiding = (w68 >> 20) & 1u;
-                    // AppleVideoDecoder.arm64e (0x1302c4) forcibly zeroes w68[21] on IRAP/IDR frames;
-                    // sps_temporal_mvp_enabled_flag is ignored by IDR slice headers and 1 in standard HEVC.
-                    p.tempMvp = (firstVclType >= 16u && firstVclType <= 23u) ? 1u : ((w68 >> 21) & 1u);
                     p.numTileCols = w30c & 0xffffu;
                     p.numTileRows = w30c >> 16;
-                    if (p.numTileCols == 0u || p.numTileRows == 0u) {
-                        const uint32_t w278 = rdU32(db, 0x278u);
-                        if ((w278 & 0xffffu) > 0u && (w278 >> 16) > 0u) {
-                            p.numTileCols = w278 & 0xffffu;
-                            p.numTileRows = w278 >> 16;
+                    if (p.numTileCols > 1u || p.numTileRows > 1u) p.tilesEn = 1u;
+                    p.tileUniform = true;
+                    if (p.tilesEn && p.numTileCols <= 24u && p.numTileRows <= 24u) {
+                        const uint32_t ctbSz = 1u << (log2CtbM3 + 3u);
+                        const uint32_t picWCtb = (p.codedW + ctbSz - 1u) / ctbSz;
+                        const uint32_t picHCtb = (p.codedH + ctbSz - 1u) / ctbSz;
+                        for (uint32_t c = 0; c < p.numTileCols; ++c) {
+                            const uint16_t b0 = rdU16(db, 0x310u + c * 2u);
+                            const uint16_t b1 = rdU16(db, 0x310u + (c + 1u) * 2u);
+                            p.tileColWidths[c] = (b1 > b0) ? uint16_t(b1 - b0) : 1u;
+                            const uint32_t expW = ((c + 1u) * picWCtb) / p.numTileCols - (c * picWCtb) / p.numTileCols;
+                            if (p.tileColWidths[c] != expW) p.tileUniform = false;
+                        }
+                        for (uint32_t r = 0; r < p.numTileRows; ++r) {
+                            const uint16_t b0 = rdU16(db, 0x33au + r * 2u);
+                            const uint16_t b1 = rdU16(db, 0x33au + (r + 1u) * 2u);
+                            p.tileRowHeights[r] = (b1 > b0) ? uint16_t(b1 - b0) : 1u;
+                            const uint32_t expH = ((r + 1u) * picHCtb) / p.numTileRows - (r * picHCtb) / p.numTileRows;
+                            if (p.tileRowHeights[r] != expH) p.tileUniform = false;
                         }
                     }
-                    if (p.numTileCols > 1u || p.numTileRows > 1u) p.tilesEn = 1u;
-                    p.sao = (((s14c >> 6) & 3u) != 0u || (s04 & 1u) != 0u) ? 1u : 0u;
-                    p.weightedPred = (s84 >> 6) & 1u;
                     p.crQpOff = sextBits(w6c & 0x1fu, 5u);
                     p.cbQpOff = sextBits((w6c >> 5) & 0x1fu, 5u);
-                    p.loopAcrossSlices = (s14c >> 17) & 1u;
                     p.loopAcrossTiles = (s14c >> 18) & 1u;
-                    const int32_t sliceQpY = int32_t((s148 >> 10) & 0x7fu);
+                    p.weightedPred = (st0 == 1u) ? ((s84 >> 6) & 1u) : 0u;
+                    p.weightedBipred = (st0 == 0u) ? ((s84 >> 6) & 1u) : 0u;
 
-                    // Solve exact HEVC IDR slice header flags (wpp, loopAcrossSlices, sliceChromaQp, deblockOverride, initQpM26)
-                    bool solvedHevc = false;
-                    if (foundVcl && firstVclLen > 2u) {
-                        uint8_t rbspHdr[128] = {};
-                        const uint32_t scanSpan = firstVclLen - 2u < 128u ? (firstVclLen - 2u) : 128u;
-                        uint32_t epbCnt = 0;
-                        if (haveSlice0Off && slice0DataOff > firstVclOff + 2u) {
-                            const uint32_t rawHdrBytes = slice0DataOff - (firstVclOff + 2u);
-                            if (rawHdrBytes <= 128u) {
-                                (void)stripEpb(rawIn + firstVclOff + 2u, rawHdrBytes, rbspHdr, sizeof rbspHdr, &epbCnt);
-                                const uint32_t rbspLen = stripEpb(rawIn + firstVclOff + 2u, scanSpan, rbspHdr, sizeof rbspHdr);
-                                solvedHevc = solveHevcIdrHeader(rbspHdr, rbspLen, rawHdrBytes - epbCnt, firstVclType, sliceQpY, p);
-                            }
-                        }
-                        if (!solvedHevc) {
-                            const uint32_t rbspLen = stripEpb(rawIn + firstVclOff + 2u, scanSpan, rbspHdr, sizeof rbspHdr);
-                            BitReader br = {rbspHdr, rbspLen * 8u, 0, false};
-                            const uint32_t firstSlice = br.getBits(1u);
-                            if (firstVclType >= 16u && firstVclType <= 23u) (void)br.getBits(1u);
-                            const uint32_t ppsId = br.getUE();
-                            if (!br.err && firstSlice == 1u && ppsId < 64u) {
-                                p.ppsId = ppsId;
-                                const uint32_t st = br.getUE();
-                                if (!br.err && st == 2u) {
-                                    if (p.sao) { (void)br.getBits(2u); }
-                                    const int32_t qpDelta = br.getSE();
-                                    if (!br.err && qpDelta >= -51 && qpDelta <= 51) {
-                                        const int32_t initQp = sliceQpY - 26 - qpDelta;
-                                        if (initQp >= -26 && initQp <= 25) p.initQpM26 = initQp;
-                                    }
-                                }
-                            }
-                        }
+                    // Enable canonical SPS/PPS + per-slice header rewriting whenever slice0DataOff is available.
+                    p.rewriteSlices = hevcHaveSliceOff[0];
+                    if (p.rewriteSlices) {
+                        p.log2MaxPocM4 = 12u;
+                        p.longTermPresent = 1u;
+                        p.sao = 1u;
+                        p.tempMvp = 1u;
+                        p.ppsId = 0u;
+                        p.cabacInitPresent = 1u;
+                        p.l0DefaultM1 = 0u;
+                        p.l1DefaultM1 = 0u;
+                        p.initQpM26 = 0;
+                        p.sliceChromaQp = 1u;
+                        p.loopAcrossSlices = 1u;
+                        p.deblockCtrlPresent = 1u;
+                        p.deblockOverride = 1u;
+                        p.listsModPresent = 1u;
+                    } else {
+                        p.log2MaxPocM4 = 4u;
+                        p.longTermPresent = 0u;
+                        p.sao = (((s14c >> 6) & 3u) != 0u || (s04 & 1u) != 0u) ? 1u : 0u;
+                        p.tempMvp = (firstVclType >= 16u && firstVclType <= 23u) ? 1u : ((w68 >> 21) & 1u);
+                        p.loopAcrossSlices = (s14c >> 17) & 1u;
+                        p.listsModPresent = 0u;
                     }
                     p.valid = true;
-                    const uint32_t psLen = packHevcParamSets(p, hwBuf, outCap);
-                    if (psLen) {
-                        hwLen += psLen;
-                        hw->paramSetsSent = true;
+                    if (p.chromaFmt != 1u) {
+                        hw->unsupportedStream = true;
+                        avdTrace("AVD HEVC reject non-420 pid=%d cf=%u %ux%u bd=%u",
+                                 pid, p.chromaFmt, p.codedW, p.codedH, 8u + p.bdLuma);
+                    } else {
+                        const uint32_t psLen = packHevcParamSets(p, hwBuf, outCap);
+                        if (psLen) {
+                            hwLen += psLen;
+                            hw->paramSetsSent = true;
+                            hw->cacheParamSets(hwBuf, psLen);
+                        }
+                        avdTrace("AVD HEVC synth rw=%d %ux%u cf=%u bd=%u ctb=%u lpm=%u/%u wpp=%u cuQp=%u/%u sh=%u ts=%u tiles=%ux%u(u=%d) slOff=%u ps=%u",
+                                 p.rewriteSlices ? 1 : 0, p.codedW, p.codedH, p.chromaFmt, 8u + p.bdLuma,
+                                 1u << (log2CtbM3 + 3u), p.log2ParallelMergeM2, rawLpm,
+                                 p.wpp, p.cuQpDeltaEn, p.diffCuQpDeltaDepth, p.signDataHiding, p.transformSkip,
+                                 p.numTileCols, p.numTileRows, p.tileUniform ? 1 : 0,
+                                 hevcHaveSliceOff[0] ? hevcSliceDataOff[0] : 0u, psLen);
                     }
-                    avdTrace("AVD HEVC synth sol=%d %ux%u bd=%u sao=%u wpp=%u cuQp=%u/%u sh=%u ts=%u tiles=%ux%u slOff=%u initQp=%d ps=%u",
-                             solvedHevc ? 1 : 0, p.codedW, p.codedH, 8u + p.bdLuma,
-                             p.sao, p.wpp, p.cuQpDeltaEn, p.diffCuQpDeltaDepth, p.signDataHiding, p.transformSkip,
-                             p.numTileCols, p.numTileRows, slice0DataOff, p.initQpM26, psLen);
                 }
             }
-            if (db) IOFree(db, 0xe00u);
         }
 
         // On H.264 non-IDR slices, verify synthesized SPS/PPS against exact slice0DataOff (first inter-slice)
@@ -3618,7 +6642,7 @@ IOReturn AppleAVDUserClient::handleSubmitDecode(const uint8_t *in, uint32_t inSz
                         }
                         p.interVerified = true;
                         if (spsDirty && hw->avcIdrAnnexB && hw->avcIdrAnnexBLen > 0u) {
-                            // Re-seed Iris DPB with corrected SPS+PPS+cached IDR silently before this inter-slice.
+                            // Re-seed Iris33 DPB with corrected SPS+PPS+cached IDR silently before this inter-slice.
                             const uint32_t seedCap = hw->avcIdrAnnexBLen + 256u;
                             uint8_t *seedBuf = static_cast<uint8_t *>(IOMalloc(seedCap));
                             if (seedBuf) {
@@ -3668,6 +6692,7 @@ IOReturn AppleAVDUserClient::handleSubmitDecode(const uint8_t *in, uint32_t inSz
                     const uint32_t psLen = packH264ParamSets(p, hwBuf, outCap);
                     if (psLen) {
                         hwLen += psLen;
+                        hw->cacheParamSets(hwBuf, psLen);
                         avdTrace("AVD H264 re-emit SPS+PPS fn=%u poc=%u bf=%u wp=%u wbp=%u l0=%u l1=%u ps=%u",
                                  p.log2MaxFnM4, p.log2MaxPocM4, p.bottomFieldPocPresent,
                                  p.weightedPred, p.weightedBipred, p.l0DefaultM1, p.l1DefaultM1, psLen);
@@ -3676,6 +6701,9 @@ IOReturn AppleAVDUserClient::handleSubmitDecode(const uint8_t *in, uint32_t inSz
                     const uint32_t psLen = packH264PpsOnly(p, hwBuf, outCap);
                     if (psLen) {
                         hwLen += psLen;
+                        uint8_t fullPs[256];
+                        const uint32_t fullN = packH264ParamSets(p, fullPs, sizeof fullPs);
+                        if (fullN) hw->cacheParamSets(fullPs, fullN);
                         avdTrace("AVD H264 re-emit PPS wp=%u wbp=%u l0=%u l1=%u ps=%u",
                                  p.weightedPred, p.weightedBipred, p.l0DefaultM1, p.l1DefaultM1, psLen);
                     }
@@ -3683,51 +6711,336 @@ IOReturn AppleAVDUserClient::handleSubmitDecode(const uint8_t *in, uint32_t inSz
             }
         }
 
-        // On HEVC first inter-slice (P/B), check slice+0x84 bit 6 for weighted_pred_flag (P) / weighted_bipred_flag (B)
-        if (!hasInbandSps && hw->paramSetsSent && codec == 2u && foundVcl && firstVclLen > 2u &&
-            decBufVA > 0x10000ULL && decBufSz >= 0xe00u) {
-            uint32_t s84 = 0;
-            if (copyFromTask(owner, decBufVA + 0xbccu + 0x84u, &s84, 4u) && ((s84 >> 6) & 1u)) {
-                uint8_t rbspHdr[16] = {};
-                const uint32_t scanSpan = firstVclLen - 2u < 16u ? (firstVclLen - 2u) : 16u;
-                const uint32_t rbspLen = stripEpb(rawIn + firstVclOff + 2u, scanSpan, rbspHdr, sizeof rbspHdr);
-                BitReader br = {rbspHdr, rbspLen * 8u, 0, false};
-                const uint32_t firstSl = br.getBits(1u);
-                if (firstVclType >= 16u && firstVclType <= 23u) (void)br.getBits(1u);
-                (void)br.getUE(); // pps_id
-                const uint32_t st = br.getUE();
-                bool changed = false;
-                if (!br.err && firstSl == 1u) {
-                    if (st == 1u && !hw->hevcParams.weightedPred) { hw->hevcParams.weightedPred = 1u; changed = true; }
-                    else if (st == 0u && !hw->hevcParams.weightedBipred) { hw->hevcParams.weightedBipred = 1u; changed = true; }
-                }
-                if (changed) {
-                    const uint32_t psLen = packHevcPpsOnly(hw->hevcParams, hwBuf, outCap);
+        // HEVC canonical slice-header rewriter: rewrites every VCL slice header from AppleVideoDecoder's
+        // decBuf (0x15c active DPB diffPocs + 0xbcc + s*0x170 slice registers) and appends raw CABAC bytes.
+        bool hevcRewritten = false;
+        if (!hasInbandSps && hw->paramSetsSent && codec == 2u && hw->hevcParams.rewriteSlices &&
+            foundVcl && hevcHaveSliceOff[0] && decBufVA > 0x10000ULL && decBufSz >= 0xe00u) {
+            uint16_t numSlicesHdr = 1u;
+            (void)copyFromTask(owner, decBufVA + 0x1au, &numSlicesHdr, sizeof numSlicesHdr);
+            uint32_t numSlices = numSlicesHdr > 0u ? uint32_t(numSlicesHdr) : 1u;
+            if (numSlices > 8u) numSlices = 8u;
+            uint32_t dbNeed = 0xbccu + numSlices * 0x170u;
+            if (dbNeed < 0xe00u) dbNeed = 0xe00u;
+            if (dbNeed > decBufSz) dbNeed = decBufSz;
+
+            uint8_t *db = ensureDecBufScratch(dbNeed);
+            if (!hevcScratch) hevcScratch = static_cast<HevcRewriteScratch *>(IOMalloc(sizeof(HevcRewriteScratch)));
+            HevcRewriteScratch *sc = hevcScratch;
+            if (db && sc && copyFromTask(owner, decBufVA, db, dbNeed)) {
+                HevcSynthParams &p = hw->hevcParams;
+                const uint8_t *sl0 = db + 0xbccu;
+                const uint32_t s04_0 = rdU32(sl0, 0x04u);
+                const uint32_t s84_0 = rdU32(sl0, 0x84u);
+                const uint32_t st0 = (s04_0 >> 16) & 3u;
+                const uint32_t wpEn0 = (s84_0 >> 6) & 1u;
+
+                // Dynamically update PPS weighted_pred / weighted_bipred if enabled on first P/B slice
+                bool ppsChanged = false;
+                if (st0 == 1u && wpEn0 != p.weightedPred) { p.weightedPred = wpEn0; ppsChanged = true; }
+                else if (st0 == 0u && wpEn0 != p.weightedBipred) { p.weightedBipred = wpEn0; ppsChanged = true; }
+                if (ppsChanged) {
+                    const uint32_t psLen = packHevcPpsOnly(p, hwBuf + hwLen, outCap - hwLen);
                     if (psLen) {
                         hwLen += psLen;
-                        avdTrace("AVD HEVC re-emit PPS wp=%u wbp=%u psLen=%u",
-                                 hw->hevcParams.weightedPred, hw->hevcParams.weightedBipred, psLen);
+                        uint8_t fullPs[512];
+                        const uint32_t fullN = packHevcParamSets(p, fullPs, sizeof fullPs);
+                        if (fullN) hw->cacheParamSets(fullPs, fullN);
+                        avdTrace("AVD HEVC re-emit PPS wp=%u wbp=%u psLen=%u", p.weightedPred, p.weightedBipred, psLen);
                     }
+                }
+
+                // 1. Read active reference pictures from decBuf + 0x15c[0..7]
+                const uint32_t wRef0 = rdU32(db, 0x15cu);
+                uint32_t numActive = (wRef0 & 0x01000000u) ? (((wRef0 >> 28) & 0xfu) + 1u) : 0u;
+                if (numActive > 8u) numActive = 8u;
+                int32_t actDiffPoc[8] = {};
+                uint8_t actLongTerm[8] = {};
+                for (uint32_t i = 0; i < numActive; ++i) {
+                    const uint32_t w = rdU32(db, 0x15cu + i * 4u);
+                    actDiffPoc[i] = sextBits(w & 0x1ffffu, 17u); // currPoc - refPoc[i]
+                    actLongTerm[i] = uint8_t((w >> 17) & 1u);
+                }
+
+                // 2. Reconstruct exact currPoc from IDR reset or DPB reference POC + diffPoc
+                int32_t currPoc = 0;
+                bool matchedPoc = false;
+                if (firstVclType == 19u || firstVclType == 20u) {
+                    currPoc = 0;
+                    matchedPoc = true;
+                    memset(hw->hevcDpb, 0, sizeof hw->hevcDpb);
+                    hw->hevcMaxPoc = 0;
+                    hw->hevcHavePoc = true;
+                } else if (numActive > 0u) {
+                    for (uint32_t i = 0; i < numActive && !matchedPoc; ++i) {
+                        for (unsigned d = 0; d < 16u; ++d) {
+                            const AvdIrisDec::HevcDpbSlot &ds = hw->hevcDpb[d];
+                            if (!ds.used) continue;
+                            if ((hevcRefKeyA[i] && ds.keyA == hevcRefKeyA[i]) ||
+                                (hevcRefKeyB[i] && ds.keyB == hevcRefKeyB[i])) {
+                                currPoc = ds.poc + actDiffPoc[i];
+                                matchedPoc = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!matchedPoc) {
+                        currPoc = hw->hevcHavePoc ? (hw->hevcLastPoc + 1) : 0;
+                    }
+                } else {
+                    currPoc = hw->hevcHavePoc ? (hw->hevcMaxPoc + 1) : 0;
+                    matchedPoc = true;
+                }
+
+                // 3. Build inline ST-RPS (active used=1 + live DPB StFoll used=0) and LT list
+                const uint32_t maxDpbM1 = (p.codedW * p.codedH > 2097152u) ? 5u : 6u;
+                HevcRpsEntry allSt[16] = {};
+                uint32_t stCnt = 0;
+                HevcLtEntry ltList[8] = {};
+                uint32_t ltCnt = 0;
+
+                if (firstVclType != 19u && firstVclType != 20u) {
+                    for (uint32_t i = 0; i < numActive; ++i) {
+                        const int32_t dPoc = -actDiffPoc[i]; // refPoc - currPoc
+                        if (dPoc == 0) continue;
+                        if (actLongTerm[i]) {
+                            if (ltCnt < 8u) {
+                                ltList[ltCnt++] = {uint32_t(currPoc + dPoc) & 0xffffu, 1u, uint8_t(i)};
+                            }
+                        } else {
+                            bool dup = false;
+                            for (uint32_t k = 0; k < stCnt; ++k) {
+                                if (allSt[k].deltaPoc == dPoc) { dup = true; break; }
+                            }
+                            if (!dup && stCnt < 16u) {
+                                allSt[stCnt++] = {dPoc, 1u, uint8_t(i)};
+                            }
+                        }
+                    }
+
+                    // Append live reference pictures from kernel DPB tracker as StFoll (used=0)
+                    // so Iris33 never evicts references still needed by later frames in hierarchical B-GOPs.
+                    int32_t follPocs[16] = {};
+                    uint32_t follCnt = 0;
+                    for (unsigned d = 0; d < 16u; ++d) {
+                        const AvdIrisDec::HevcDpbSlot &ds = hw->hevcDpb[d];
+                        if (!ds.used || !ds.isRef) continue;
+                        if ((hevcCurKeyA && ds.keyA == hevcCurKeyA) ||
+                            (hevcCurKeyB && ds.keyB == hevcCurKeyB)) continue;
+                        if (ds.poc == currPoc) continue;
+                        const int32_t dPoc = ds.poc - currPoc;
+                        bool dup = false;
+                        for (uint32_t k = 0; k < stCnt; ++k)
+                            if (allSt[k].deltaPoc == dPoc) { dup = true; break; }
+                        for (uint32_t k = 0; k < ltCnt && !dup; ++k)
+                            if (ltList[k].pocLsb == (uint32_t(ds.poc) & 0xffffu)) { dup = true; break; }
+                        for (uint32_t k = 0; k < follCnt && !dup; ++k)
+                            if (follPocs[k] == ds.poc) { dup = true; break; }
+                        if (!dup && follCnt < 16u) follPocs[follCnt++] = ds.poc;
+                    }
+                    // Sort follow refs by descending POC (keep newest refs, evict oldest/lowest POC first)
+                    for (uint32_t a = 0; a < follCnt; ++a) {
+                        for (uint32_t b = a + 1u; b < follCnt; ++b) {
+                            if (follPocs[b] > follPocs[a]) {
+                                const int32_t tmp = follPocs[a];
+                                follPocs[a] = follPocs[b];
+                                follPocs[b] = tmp;
+                            }
+                        }
+                    }
+                    const uint32_t totalUsed = stCnt + ltCnt;
+                    const uint32_t maxFoll = (maxDpbM1 > totalUsed) ? (maxDpbM1 - totalUsed) : 0u;
+                    const uint32_t addFoll = follCnt < maxFoll ? follCnt : maxFoll;
+                    for (uint32_t f = 0; f < addFoll && stCnt < 16u; ++f) {
+                        allSt[stCnt++] = {follPocs[f] - currPoc, 0u, 0xffu};
+                    }
+                }
+
+                // Split ST-RPS into negative (increasing |deltaPoc|) and positive (increasing deltaPoc)
+                HevcRpsEntry negRps[16] = {}, posRps[16] = {};
+                uint32_t negCnt = 0, posCnt = 0;
+                for (uint32_t k = 0; k < stCnt; ++k) {
+                    if (allSt[k].deltaPoc < 0) negRps[negCnt++] = allSt[k];
+                    else if (allSt[k].deltaPoc > 0) posRps[posCnt++] = allSt[k];
+                }
+                for (uint32_t a = 0; a < negCnt; ++a) {
+                    for (uint32_t b = a + 1u; b < negCnt; ++b) {
+                        if (-negRps[b].deltaPoc < -negRps[a].deltaPoc) {
+                            HevcRpsEntry tmp = negRps[a]; negRps[a] = negRps[b]; negRps[b] = tmp;
+                        }
+                    }
+                }
+                for (uint32_t a = 0; a < posCnt; ++a) {
+                    for (uint32_t b = a + 1u; b < posCnt; ++b) {
+                        if (posRps[b].deltaPoc < posRps[a].deltaPoc) {
+                            HevcRpsEntry tmp = posRps[a]; posRps[a] = posRps[b]; posRps[b] = tmp;
+                        }
+                    }
+                }
+
+                // 4. Rewrite all NALUs from rawIn into hwBuf
+                uint32_t rwStartLen = hwLen;
+                uint32_t pos = 0, vclIdx = 0;
+                uint32_t dbgEp = 0;
+                bool allOk = true;
+                while (pos + 4u <= inDataSz) {
+                    const uint32_t nlen = rdBE32(rawIn + pos);
+                    pos += 4u;
+                    if (nlen == 0u || nlen > inDataSz - pos) break;
+                    const uint32_t nt = (rawIn[pos] >> 1) & 0x3fu;
+                    if (nt <= 31u) {
+                        const uint32_t si = vclIdx++;
+                        const uint32_t slOff = 0xbccu + si * 0x170u;
+                        if (si >= 8u || !hevcHaveSliceOff[si] || slOff + 0x170u > dbNeed) {
+                            allOk = false;
+                            break;
+                        }
+                        const uint32_t relDataOff = (hevcSliceDataOff[si] >= inOff)
+                            ? (hevcSliceDataOff[si] - inOff) : hevcSliceDataOff[si];
+                        uint32_t hdrRawBytes = 0u;
+                        if (relDataOff >= pos + 2u && relDataOff < pos + nlen) {
+                            hdrRawBytes = relDataOff - (pos + 2u);
+                        } else if (!(p.tilesEn || p.wpp)) {
+                            allOk = false;
+                            break;
+                        }
+                        const uint8_t *sl = db + slOff;
+
+                        // Resolve exact collocated_ref_idx from collocated MV buffer patch (0xd1c + si*0x170)
+                        uint32_t colRefIdx = 0u;
+                        if (hevcSliceColMvKey[si]) {
+                            const uint32_t s04 = rdU32(sl, 0x04u);
+                            const uint32_t st = (s04 >> 16) & 3u;
+                            const uint32_t numL0 = ((s04 >> 11) & 0xfu) + 1u;
+                            const uint32_t numL1 = (st == 0u) ? (((s04 >> 7) & 0xfu) + 1u) : 0u;
+                            const uint32_t colFromL0 = (st == 0u) ? (((s04 >> 4) & 1u) ? 0u : 1u) : 1u;
+                            int32_t colPoc = 0;
+                            bool haveColPoc = false;
+                            for (unsigned d = 0; d < 16u; ++d) {
+                                if (hw->hevcDpb[d].used && hw->hevcDpb[d].colMvKey == hevcSliceColMvKey[si]) {
+                                    colPoc = hw->hevcDpb[d].poc;
+                                    haveColPoc = true;
+                                    break;
+                                }
+                            }
+                            if (haveColPoc) {
+                                uint32_t targetAct = 0xffu;
+                                for (uint32_t a = 0; a < numActive; ++a) {
+                                    if (currPoc - actDiffPoc[a] == colPoc) { targetAct = a; break; }
+                                }
+                                if (targetAct != 0xffu) {
+                                    const uint32_t listCnt = colFromL0 ? numL0 : numL1;
+                                    const uint32_t listBase = colFromL0 ? 0u : numL0;
+                                    for (uint32_t k = 0; k < listCnt; ++k) {
+                                        if ((rdU32(sl, 0x08u + (listBase + k) * 4u) & 0xfu) == targetAct) {
+                                            colRefIdx = k;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        uint32_t epN = 0, usedHdr = 0;
+                        const uint32_t outN = rewriteHevcSliceNal(
+                            p, rawIn + pos, nlen, hdrRawBytes, sl, si == 0u, currPoc,
+                            negRps, negCnt, posRps, posCnt, ltList, ltCnt, colRefIdx,
+                            sc, hwBuf + hwLen, outCap - hwLen, &epN, &usedHdr);
+                        if (!outN) { allOk = false; break; }
+                        if (si == 0u) {
+                            dbgEp = epN;
+                            if (tc <= 4u && usedHdr != hdrRawBytes) {
+                                avdTrace("AVD HEVC hdr-fix[%u] d20=%u d28=%u orig=%u->%u ep=%u cab=%u",
+                                         tc, hevcSliceDataOff[0], hevcSliceOffD28[0],
+                                         hdrRawBytes, usedHdr, epN, nlen - (2u + usedHdr));
+                            }
+                            if ((p.tilesEn || p.wpp) && epN == 0u && tc <= 4u) {
+                                const uint32_t rLen = stripEpb(rawIn + pos + 2u, usedHdr, sc->origRbsp, sizeof sc->origRbsp);
+                                const uint32_t t0 = rLen > 8u ? (rLen - 8u) : 0u;
+                                uint8_t tb[8] = {};
+                                for (uint32_t k = 0; k < 8u && t0 + k < rLen; ++k) tb[k] = sc->origRbsp[t0 + k];
+                                avdTrace("AVD HEVC ep0[%u] pos=%u inOff=%u rel=%u hdr=%u rbsp=%u cab=%u tail=%02x%02x%02x%02x%02x%02x%02x%02x",
+                                         tc, pos, inOff, relDataOff, usedHdr, rLen, nlen - (2u + usedHdr),
+                                         tb[0], tb[1], tb[2], tb[3], tb[4], tb[5], tb[6], tb[7]);
+                            }
+                        }
+                        hwLen += outN;
+                    } else {
+                        if (hwLen + 4u + nlen > outCap) { allOk = false; break; }
+                        hwBuf[hwLen++] = 0; hwBuf[hwLen++] = 0; hwBuf[hwLen++] = 0; hwBuf[hwLen++] = 1;
+                        memcpy(hwBuf + hwLen, rawIn + pos, nlen);
+                        hwLen += nlen;
+                    }
+                    pos += nlen;
+                }
+
+                if (allOk && vclIdx > 0u) {
+                    hevcRewritten = true;
+                    // 5. Update kernel HEVC DPB tracker with current picture
+                    const bool isRefPic = (firstVclType >= 16u && firstVclType <= 23u) || ((firstVclType & 1u) != 0u);
+                    for (unsigned d = 0; d < 16u; ++d) {
+                        if (!hw->hevcDpb[d].used) continue;
+                        if ((hevcCurKeyA && hw->hevcDpb[d].keyA == hevcCurKeyA) ||
+                            (hevcCurKeyB && hw->hevcDpb[d].keyB == hevcCurKeyB)) {
+                            hw->hevcDpb[d] = {};
+                        }
+                    }
+                    if (isRefPic && (hevcCurKeyA || hevcCurKeyB)) {
+                        unsigned slot = 16u;
+                        for (unsigned d = 0; d < 16u; ++d) {
+                            if (!hw->hevcDpb[d].used) { slot = d; break; }
+                        }
+                        if (slot == 16u) {
+                            slot = 0u;
+                            for (unsigned d = 1u; d < 16u; ++d)
+                                if (hw->hevcDpb[d].poc < hw->hevcDpb[slot].poc) slot = d;
+                        }
+                        hw->hevcDpb[slot] = {true, true, hevcCurKeyA, hevcCurKeyB, hevcCurColMvKey, currPoc};
+                    }
+                    hw->hevcLastPoc = currPoc;
+                    if (!hw->hevcHavePoc || currPoc > hw->hevcMaxPoc) hw->hevcMaxPoc = currPoc;
+                    hw->hevcHavePoc = true;
+
+                    if (tc <= 8u) {
+                        avdTrace("AVD HEVC rw[%u] nt=%u st=%u poc=%d(m=%d) act=%u rps=%u/%u/%u ep=%u sl=%u",
+                                 tc, firstVclType, st0, currPoc, matchedPoc ? 1 : 0,
+                                 numActive, negCnt, posCnt, ltCnt, dbgEp, vclIdx);
+                    }
+                } else {
+                    hwLen = rwStartLen;
+                    avdTrace("AVD HEVC rw-fallback[%u] nt=%u vcl=%u", tc, firstVclType, vclIdx);
                 }
             }
         }
 
-        if (annexB && annexLen > 0u && hwLen + annexLen <= outCap) {
-            memcpy(hwBuf + hwLen, annexB, annexLen);
-            hwLen += annexLen;
+        if (!hevcRewritten && hwLen < outCap) {
+            hwLen += emitRawInAsAnnexB(hwBuf + hwLen, outCap - hwLen);
         }
-        if (annexB) IOFree(annexB, inDataSz + 256u);
+        if (foundVcl) {
+            if (codec == 1u && firstVclType == 5u) isIdrFrame = true;
+            else if (codec == 2u && (firstVclType == 19u || firstVclType == 20u)) isIdrFrame = true;
+        }
+    }
+    } // end ScopedScratchLock
+
+    if (tc <= 4u || (codec == 4u && tc <= 8u) || (frameHasTileOff && tc <= 12u)) {
+        avdTrace("AVD sub[%u] pid=%d c=%u fn=%u se=%u idr=%d disp=%u tgt=%u ok=%d fmt=0x%x pl=%u %llux%llu bpr=%llu uvOff=%llu sz=%llu yAdd=%llu uvAdd=%llu t=%d p0=(0x%x,%u,%u) p1=(0x%x,%u,%u) hwLen=%u",
+                 tc, pid, codec, frameNum, showExist, isIdrFrame ? 1 : 0, dispIosid, targetIosid, preOk ? 1 : 0,
+                 preView.format, preView.planes, preView.plane[0].width, preView.plane[0].height,
+                 preView.plane[0].bytesPerRow, preView.plane[1].offset, preView.size,
+                 frameYOff, frameUVOff, frameHasTileOff ? 1 : 0,
+                 dbgP0Cmd, dbgP0Sh, dbgP0Add, dbgP1Cmd, dbgP1Sh, dbgP1Add, hwLen);
     }
 
-    IOFree(rawIn, inDataSz);
-
-    if (tc <= 4u || (codec == 4u && tc <= 8u)) {
-        avdTrace("AVD sub[%u] pid=%d c=%u fn=%u se=%u disp=%u tgt=%u ok=%d fmt=0x%x pl=%u bpr=%llu hwLen=%u",
-                 tc, pid, codec, frameNum, showExist, dispIosid, targetIosid, preOk ? 1 : 0,
-                 preView.format, preView.planes, preView.plane[0].bytesPerRow, hwLen);
+    if (hw->unsupportedStream) {
+        IOFree(hwBuf, outCap);
+        completeFrame(frameNum, 0x13c);
+        return kIOReturnSuccess;
     }
 
-    if (!hwLen || !hw->enqueueFrame(frameNum, targetIosid, hwBuf, hwLen, outCap)) {
+    if (!hwLen || !hw->enqueueFrame(frameNum, targetIosid, hwBuf, hwLen, outCap,
+                                    preOk ? &preView : nullptr, preAnchorPa, isIdrFrame,
+                                    frameYOff, frameUVOff, frameHasTileOff)) {
         if (!hwLen) IOFree(hwBuf, outCap);
         completeFrame(frameNum, 0);
     }
@@ -3791,13 +7104,20 @@ void AppleAVDUserClient::free() {
         IOLockFree(clientLock);
         clientLock = nullptr;
     }
+    if (submitScratchLock) {
+        IOLockLock(submitScratchLock);
+        freeSubmitScratchLocked();
+        IOLockUnlock(submitScratchLock);
+        IOLockFree(submitScratchLock);
+        submitScratchLock = nullptr;
+    }
     if (mappings) { IODeleteData(mappings, AvdMapping, kMaxAvdMappings); mappings = nullptr; }
     surfCache.destroy();
     super::free();
 }
 
 // ============================================================================
-// True Native macOS 27.3 AppleAVE2Driver / AppleAVE2UserClient (Qcom Iris)
+// True Native macOS 27.3 AppleAVE2Driver / AppleAVE2UserClient (Qcom Iris33)
 // ============================================================================
 
 class AppleAVE2Driver : public IOService {
@@ -3823,8 +7143,8 @@ public:
             setProperty("IOAVEHEVCEncoderCapabilities", d);
             d->release();
         }
-        setProperty("AVCEncoderMaxPixelRate", 497664000ULL, 64);
-        setProperty("HEVCEncoderMaxPixelRate", 497664000ULL, 64);
+        setProperty("AVCEncoderMaxPixelRate", 995328000ULL, 64);
+        setProperty("HEVCEncoderMaxPixelRate", 995328000ULL, 64);
 
         registerService(kIOServiceSynchronous);
         return true;
@@ -3974,6 +7294,14 @@ IOReturn AppleAVE2UserClient::externalMethod(uint32_t sel, IOExternalMethodArgum
                     ucInfoIosid = rdU32(hdr, 0x28u);
                     aveCodec = rdU32(hdr, 0x398u); // SessionSettings + 0x58: 1=H264, 2=HEVC
                     fpsHint = rdU32(hdr, 0x35cu);
+                    const uint32_t ss340 = rdU32(hdr, 0x340u);
+                    const uint32_t ss344 = rdU32(hdr, 0x344u);
+                    const uint32_t ss348 = rdU32(hdr, 0x348u);
+                    const uint32_t ss350 = rdU32(hdr, 0x350u);
+                    const uint32_t ss360 = rdU32(hdr, 0x360u);
+                    const uint32_t ss364 = rdU32(hdr, 0x364u);
+                    avdTrace("AVE SS codec=%u fps=%u [340=%x 344=%x 348=%x 350=%x 360=%x 364=%x]",
+                             aveCodec, fpsHint, ss340, ss344, ss348, ss350, ss360, ss364);
                     IOFree(hdr, 0x420u);
                 }
                 if (descLen >= 0x12c1cu) {
@@ -3983,28 +7311,36 @@ IOReturn AppleAVE2UserClient::externalMethod(uint32_t sel, IOExternalMethodArgum
             }
         }
         SurfaceView ucView = {};
-        if (!ucInfoIosid || !surfCache.lookupAny(ucInfoIosid, ucView)) {
+        SurfaceMapRef *ucMap = nullptr;
+        if (!ucInfoIosid || !surfCache.lookupAnyMapped(ucInfoIosid, ucView, ucMap)) {
+            if (ucMap) ucMap->release();
             avdTrace("AVE START failed ucInfo lookup ios=%u len=0x%llx", ucInfoIosid, descLen);
             return kIOReturnBadArgument;
         }
         EncSession *s = new EncSession();
-        if (!s || !s->startWorker(owner, &surfCache, aveCodec, ucView, brHint, fpsHint, onEncNotify, this) ||
+        if (!s || !s->startWorker(owner, &surfCache, aveCodec, ucView, ucMap, brHint, fpsHint, onEncNotify, this) ||
             !s->allocPools()) {
+            if (ucMap) ucMap->release();
             avdTrace("AVE START failed pool/worker codec=%u ucIos=%u", aveCodec, ucInfoIosid);
             if (s) { s->teardown(); delete s; }
             return kIOReturnNoMemory;
         }
         // Publish CodedData[0..3] (+0xa84) and CodedHeader[0..3] (+0xafc) IOSurfaceIDs into UCInfo[startIdx]
-        const uint64_t slotBase = ucView.base + uint64_t(startIdx) * kAveFrameInfoStride;
+        const uint64_t slotOff = uint64_t(startIdx) * kAveFrameInfoStride;
         uint32_t cdIds[kAvePoolCount] = {}, chIds[kAvePoolCount] = {};
         for (uint32_t i = 0; i < kAvePoolCount; ++i) {
             cdIds[i] = s->codedData[i].id;
             chIds[i] = s->codedHeader[i].id;
         }
-        if (slotBase + 0x1000u <= ucView.base + ucView.size) {
-            (void)copyToTask(owner, slotBase + 0xa84u, cdIds, sizeof cdIds);
-            (void)copyToTask(owner, slotBase + 0xafcu, chIds, sizeof chIds);
+        if (ucMap && ucMap->kva && slotOff + 0x1000u <= ucMap->size) {
+            memcpy(ucMap->kva + slotOff + 0xa84u, cdIds, sizeof cdIds);
+            memcpy(ucMap->kva + slotOff + 0xafcu, chIds, sizeof chIds);
+            __asm__ volatile("dsb ish" ::: "memory");
+        } else if (slotOff + 0x1000u <= ucView.size) {
+            (void)copyToTask(owner, ucView.base + slotOff + 0xa84u, cdIds, sizeof cdIds);
+            (void)copyToTask(owner, ucView.base + slotOff + 0xafcu, chIds, sizeof chIds);
         }
+        if (ucMap) ucMap->release();
         IOLockLock(clientLock);
         teardownSessionLocked();
         session = s;
@@ -4013,8 +7349,13 @@ IOReturn AppleAVE2UserClient::externalMethod(uint32_t sel, IOExternalMethodArgum
                  pid, aveCodec, ucInfoIosid, startIdx,
                  cdIds[0], cdIds[1], cdIds[2], cdIds[3], chIds[0], chIds[1], chIds[2], chIds[3]);
         if (out && outSz >= 0x150u) {
-            wrU32(out, 0x20, 1u);
-            wrU32(out, 0x24, 1u);
+            // Verified in AppleVideoEncoder.bundle AVE_USL_Drv_Start (0x195918) +
+            // AVE_Perf_DecideInputQueueNum (0x5d56c):
+            //   +0x20 = bestInputQueueNum (8 -> unlocks full STAGE_2 + CopyPool overlap!)
+            //   +0x24 = minInputQueueNum  (1 -> preserves low-latency MaxFrameDelayCount=1 callers)
+            //   +0x34 = codedData/codedHeader pool count (kAvePoolCount=8)
+            wrU32(out, 0x20, kAveBestInputQueue);
+            wrU32(out, 0x24, kAveMinInputQueue);
             wrU32(out, 0x34, kAvePoolCount);
             a->structureOutputSize = 0x150u;
         }
@@ -4041,10 +7382,17 @@ IOReturn AppleAVE2UserClient::externalMethod(uint32_t sel, IOExternalMethodArgum
             a->structureOutputSize = outSz < 0x20u ? outSz : 0x20u;
             return kIOReturnSuccess;
         }
-        const uint64_t slotBase = s->ucInfo.base + uint64_t(ucIdx) * kAveFrameInfoStride;
+        const uint64_t slotOff = uint64_t(ucIdx) * kAveFrameInfoStride;
         uint32_t dataType = (sel == 6u) ? 6u : ((sel == 8u) ? 8u : 7u);
         uint32_t frameNum = 0, yuvIosid = 0;
-        if (slotBase + 0x1000u <= s->ucInfo.base + s->ucInfo.size) {
+        if (s->ucInfoMap && s->ucInfoMap->kva && slotOff + 0x1000u <= s->ucInfoMap->size) {
+            const uint8_t *sp = s->ucInfoMap->kva + slotOff;
+            const uint32_t slotDt = rdU32(sp, 0x04u);
+            if (slotDt) dataType = slotDt;
+            frameNum = rdU32(sp, 0x28u);
+            if (dataType == 7u) yuvIosid = rdU32(sp, 0x9ccu);
+        } else if (slotOff + 0x1000u <= s->ucInfo.size) {
+            const uint64_t slotBase = s->ucInfo.base + slotOff;
             uint32_t slotDt = 0;
             if (copyFromTask(owner, slotBase + 0x04u, &slotDt, 4u) && slotDt) dataType = slotDt;
             (void)copyFromTask(owner, slotBase + 0x28u, &frameNum, 4u);
@@ -4054,15 +7402,18 @@ IOReturn AppleAVE2UserClient::externalMethod(uint32_t sel, IOExternalMethodArgum
         job.ucIdx = ucIdx;
         job.dataType = dataType;
         job.frameNum = frameNum;
+        job.yuvIosid = yuvIosid;
         if (dataType == 7u && yuvIosid) {
-            job.yuvValid = surfCache.lookup(yuvIosid, job.yuv, false);
+            job.yuvValid = surfCache.lookupMapped(yuvIosid, job.yuv, job.yuvMap, false);
         }
         if (tc <= 20u) {
-            avdTrace("AVE sel=%u pid=%d idx=%u dt=%u fn=%u yuv=%u ok=%d %llux%llu fmt=0x%x",
+            avdTrace("AVE sel=%u pid=%d idx=%u dt=%u fn=%u yuv=%u ok=%d %llux%llu bpr=%llu uvOff=%llu fmt=0x%x",
                      sel, pid, ucIdx, dataType, frameNum, yuvIosid, job.yuvValid ? 1 : 0,
-                     job.yuv.plane[0].width, job.yuv.plane[0].height, job.yuv.format);
+                     job.yuv.plane[0].width, job.yuv.plane[0].height,
+                     job.yuv.plane[0].bytesPerRow, job.yuv.plane[1].offset, job.yuv.format);
         }
         if (!s->enqueueJob(job)) {
+            if (job.yuvMap) job.yuvMap->release();
             notifyClient(1u, dataType, ucIdx);
         }
         a->structureOutputSize = outSz < 0x20u ? outSz : 0x20u;
@@ -4113,17 +7464,54 @@ extern "C" void qcom_iris_late_init_AppleVideo(void) __asm__("__GLOBAL__sub_I_Ap
 #endif
 
 static int avd_stats_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    char buf[256];
+    char buf[512];
+    const uint32_t mCalls = irisVideoMatStat(0);
+    const uint32_t mOk    = irisVideoMatStat(1);
+    const uint32_t mFail  = irisVideoMatStat(2);
+    const uint32_t mTotUs = irisVideoMatStat(3);
+    const uint32_t mOrph  = irisVideoMatStat(5);
+    const uint32_t mHooks = irisVideoMatStat(6);
     snprintf(buf, sizeof buf,
-             "stage=%d dec(open=%d sess=%d in=%d out=%d direct=%d copy=%d err=%d) "
-             "enc(open=%d sess=%d in=%d out=%d zc=%d err=%d) last_err=(%d,%d)",
+             "stage=%d dec(open=%d sess=%d in=%d out=%d direct=%d copy=%d ubwc=%u acp=%u err=%d) "
+             "enc(open=%d sess=%d in=%d out=%d zc=%d cp=%u ubwc=%u err=%d) last_err=(%d,%d) "
+             "ubwc_mode=%d coh=%d mat(rdy=%d c=%u/%u/%u avg=%uus orph=%u hook=%u) "
+             "cp_us(fmt=0x%x tot=%u civac=%u cp=%u cvac=%u ch=%u/%u al=%u)",
              qcom_iris_apple_video_stats[0], qcom_iris_apple_video_stats[1], qcom_iris_apple_video_stats[2],
              qcom_iris_apple_video_stats[3], qcom_iris_apple_video_stats[4], qcom_iris_apple_video_stats[5],
-             qcom_iris_apple_video_stats[6], qcom_iris_apple_video_stats[7], qcom_iris_apple_video_stats[8],
+             qcom_iris_apple_video_stats[6],
+             __atomic_load_n(&qcom_iris_apple_video_ext_stats[0], __ATOMIC_RELAXED),
+             __atomic_load_n(&qcom_iris_apple_video_ext_stats[1], __ATOMIC_RELAXED),
+             qcom_iris_apple_video_stats[7], qcom_iris_apple_video_stats[8],
              qcom_iris_apple_video_stats[9], qcom_iris_apple_video_stats[10], qcom_iris_apple_video_stats[11],
-             qcom_iris_apple_video_stats[12], qcom_iris_apple_video_stats[13],
-             qcom_iris_apple_video_stats[14], qcom_iris_apple_video_stats[15]);
+             qcom_iris_apple_video_stats[12],
+             __atomic_load_n(&qcom_iris_apple_video_ext_stats[2], __ATOMIC_RELAXED),
+             __atomic_load_n(&qcom_iris_apple_video_ext_stats[3], __ATOMIC_RELAXED),
+             qcom_iris_apple_video_stats[13],
+             qcom_iris_apple_video_stats[14], qcom_iris_apple_video_stats[15],
+             __atomic_load_n(&qcom_iris_apple_video_ubwc, __ATOMIC_RELAXED),
+             irisCoherent() ? 1 : 0,
+             irisVideoMaterializerReady() ? 1 : 0,
+             mCalls, mOk, mFail, mOk ? (mTotUs / mOk) : 0u, mOrph, mHooks,
+             __atomic_load_n(&gCopyProf.lastFmt, __ATOMIC_RELAXED),
+             __atomic_load_n(&gCopyProf.lastTotalUs, __ATOMIC_RELAXED),
+             __atomic_load_n(&gCopyProf.lastCivacUs, __ATOMIC_RELAXED),
+             __atomic_load_n(&gCopyProf.lastCopyUs, __ATOMIC_RELAXED),
+             __atomic_load_n(&gCopyProf.lastCvacUs, __ATOMIC_RELAXED),
+             __atomic_load_n(&gCopyProf.lastMainChunks, __ATOMIC_RELAXED),
+             CopyPool::kChunks,
+             __atomic_load_n(&gCopyProf.lastAligned, __ATOMIC_RELAXED));
     return sysctl_io_string(req, buf, sizeof buf, 0, nullptr);
+}
+
+static int avd_ubwc_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = __atomic_load_n(&qcom_iris_apple_video_ubwc, __ATOMIC_RELAXED);
+    int r = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (!r && req->newptr) {
+        if (val < 0) val = 0;
+        else if (val > 2) val = 2;
+        __atomic_store_n(&qcom_iris_apple_video_ubwc, val, __ATOMIC_RELEASE);
+    }
+    return r;
 }
 
 static int avd_trace_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -4145,20 +7533,31 @@ static int avd_trace_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req 
 
 static struct sysctl_oid avd_stats_oid;
 static struct sysctl_oid avd_trace_oid;
+static struct sysctl_oid avd_ubwc_oid;
 
 int qcom_iris_apple_video_attach(void) {
     if (qcom_iris_apple_video_stats[0] != 0) return 0;
 
+    uint32_t ubwcArg = 0;
+    if (PE_parse_boot_argn("iris-ubwc", &ubwcArg, sizeof(ubwcArg))) {
+        if (ubwcArg > 2u) ubwcArg = 2u;
+        __atomic_store_n(&qcom_iris_apple_video_ubwc, int32_t(ubwcArg), __ATOMIC_RELEASE);
+    }
+
     gSinkTableLock = IOLockAlloc();
     gTraceLock = IOLockAlloc();
-    if (!gSinkTableLock || !gTraceLock) return -1;
+    gDecSessLock = IOLockAlloc();
+    if (!gSinkTableLock || !gTraceLock || !gDecSessLock) return -1;
+    irisVideoRegisterCpuReaderCb(onVideoCpuReaderCb);
+    gCopyPool.init();
+    gAsyncCopyQueue.init();
 
-#if !VT_NATIVE_KEXT
     void *module = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!module) return -1;
+#if !VT_NATIVE_KEXT
     qcom_iris_late_init_AppleVideo();
-    if (OSMetaClass::postModLoad(module)) return -1;
 #endif
+    if (OSMetaClass::postModLoad(module)) return -1;
     qcom_iris_apple_video_stats[0] = 1;
 
     avd_stats_oid.oid_parent = &sysctl__kern_children;
@@ -4180,6 +7579,16 @@ int qcom_iris_apple_video_attach(void) {
     avd_trace_oid.oid_descr = "Qualcomm Iris native AppleAVD/AppleAVE2Driver ABI trace";
     avd_trace_oid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&avd_trace_oid);
+
+    avd_ubwc_oid.oid_parent = &sysctl__kern_children;
+    avd_ubwc_oid.oid_number = OID_AUTO;
+    avd_ubwc_oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    avd_ubwc_oid.oid_name = "iris_apple_video_ubwc";
+    avd_ubwc_oid.oid_handler = avd_ubwc_sysctl;
+    avd_ubwc_oid.oid_fmt = "I";
+    avd_ubwc_oid.oid_descr = "Qualcomm Iris Video UBWC mode (0=linear, 1=auto, 2=force; requires board hooks)";
+    avd_ubwc_oid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&avd_ubwc_oid);
 
     uint32_t enabled = 1; // iris-apple-video=0 skips publishing AppleAVD/AppleAVE2Driver
     PE_parse_boot_argn("iris-apple-video", &enabled, sizeof enabled);
