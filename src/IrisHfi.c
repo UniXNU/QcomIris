@@ -6,8 +6,26 @@ _Static_assert(sizeof(struct qcom_iris_queue_table) == 456, "iris_hfi_queue_tabl
 _Static_assert(sizeof(struct qcom_iris_hfi_header) == 32 && sizeof(struct qcom_iris_hfi_packet) == 32, "iris_hfi_header, packet");
 _Static_assert(sizeof(struct qcom_iris_hfi_buffer) == 64, "iris_hfi_buffer");
 
-static void copy_in(volatile uint8_t *to, const uint8_t *from, uint32_t n) {for (uint32_t i = 0; i < n; ++i) to[i] = from[i];}
-static void copy_out(uint8_t *to, const volatile uint8_t *from, uint32_t n) {for (uint32_t i = 0; i < n; ++i) to[i] = from[i];}
+static void copy_in(volatile uint8_t *to, const uint8_t *from, uint32_t n)
+{
+    if (!((uintptr_t)to & 3u) && !((uintptr_t)from & 3u) && !(n & 3u)) {
+        volatile uint32_t *d = (volatile uint32_t *)to;
+        const uint32_t *s = (const uint32_t *)from;
+        for (uint32_t i = 0, w = n >> 2; i < w; ++i) d[i] = s[i];
+        return;
+    }
+    for (uint32_t i = 0; i < n; ++i) to[i] = from[i];
+}
+static void copy_out(uint8_t *to, const volatile uint8_t *from, uint32_t n)
+{
+    if (!((uintptr_t)to & 3u) && !((uintptr_t)from & 3u) && !(n & 3u)) {
+        uint32_t *d = (uint32_t *)to;
+        const volatile uint32_t *s = (const volatile uint32_t *)from;
+        for (uint32_t i = 0, w = n >> 2; i < w; ++i) d[i] = s[i];
+        return;
+    }
+    for (uint32_t i = 0; i < n; ++i) to[i] = from[i];
+}
 static void zero(volatile uint8_t *p, size_t n) {for (size_t i = 0; i < n; ++i) p[i] = 0;}
 static void barrier(void)
 {
@@ -27,6 +45,11 @@ static uint32_t queue_offset(unsigned id) {return (uint32_t)sizeof(struct qcom_i
 uint32_t qcom_iris_uc_region_size(void)
 {
     return (uint32_t)((QCOM_IRIS_SFR_SIZE + QCOM_IRIS_QUEUE_BYTES + 0xfffff) & ~(size_t)0xfffff);
+}
+
+uint32_t qcom_iris_vpu33_uc_region_size(void)
+{
+    return (uint32_t)((3u * QCOM_IRIS_SFR_SIZE + QCOM_IRIS_QUEUE_BYTES + 0xfffff) & ~(size_t)0xfffff);
 }
 
 void qcom_iris_queues_init(const struct qcom_iris_queues *q, volatile uint32_t *sfr)
@@ -63,14 +86,35 @@ void qcom_iris_queues_init(const struct qcom_iris_queues *q, volatile uint32_t *
     barrier();
 }
 
+void qcom_iris_queues_init_vpu33(const struct qcom_iris_queues *q, volatile uint32_t *sfr)
+{
+    qcom_iris_queues_init(q, sfr);
+    volatile uint32_t *map = (volatile uint32_t *)(q->base + (QCOM_IRIS_VPU33_QUEUE_BYTES - 4096u));
+    zero((volatile uint8_t *)map, 4096u);
+    map[0] = 1u;
+    map[11] = 0xffae0000u; /* AON */
+    map[12] = 4096u;
+    map[19] = 0xffadf000u; /* Fence */
+    map[20] = 4096u;
+    map[21] = 0xffade000u; /* Timer */
+    map[22] = 4096u;
+    barrier();
+}
+
 int qcom_iris_queue_write(const struct qcom_iris_queues *q, const void *packet, uint32_t size)
 {
     volatile struct qcom_iris_queue_header *h = &table(q)->q_hdr[QcomIrisCmdQ];
     volatile uint8_t *queue = q->base + queue_offset(QcomIrisCmdQ);
-    const uint32_t write_idx = h->write_idx * 4, read_idx = h->read_idx * 4;
+    const uint32_t writer = h->write_idx, reader = h->read_idx;
+    if (writer >= QCOM_IRIS_IFACEQ_QUEUE_SIZE / 4 || reader >= QCOM_IRIS_IFACEQ_QUEUE_SIZE / 4) return -1;
+    const uint32_t write_idx = writer * 4, read_idx = reader * 4;
     if (!packet || !size || (size & 3) || write_idx >= QCOM_IRIS_IFACEQ_QUEUE_SIZE || read_idx >= QCOM_IRIS_IFACEQ_QUEUE_SIZE) return -1;
     const uint32_t empty = write_idx < read_idx ? read_idx - write_idx : QCOM_IRIS_IFACEQ_QUEUE_SIZE - (write_idx - read_idx);
-    if (empty <= size) return -1;
+    if (size >= empty) {
+        h->tx_req = 1;
+        barrier();
+        return -1;
+    }
     h->tx_req = 0;
     uint32_t new_write = write_idx + size;
     if (new_write < QCOM_IRIS_IFACEQ_QUEUE_SIZE) {
@@ -93,7 +137,9 @@ int qcom_iris_queue_read(const struct qcom_iris_queues *q, unsigned id, void *pa
     volatile struct qcom_iris_queue_header *h = &table(q)->q_hdr[id];
     volatile uint8_t *queue = q->base + queue_offset(id);
     const uint32_t receive_request = id == QcomIrisMsgQ ? 1 : 0;
-    const uint32_t write_idx = h->write_idx * 4, read_idx = h->read_idx * 4;
+    const uint32_t writer = h->write_idx, reader = h->read_idx;
+    if (writer >= QCOM_IRIS_IFACEQ_QUEUE_SIZE / 4 || reader >= QCOM_IRIS_IFACEQ_QUEUE_SIZE / 4) return -1;
+    const uint32_t write_idx = writer * 4, read_idx = reader * 4;
     if (read_idx == write_idx) {
         h->rx_req = receive_request;
         barrier();
@@ -103,7 +149,8 @@ int qcom_iris_queue_read(const struct qcom_iris_queues *q, unsigned id, void *pa
     barrier();
     uint32_t size;
     copy_out((uint8_t *)&size, queue + read_idx, 4);
-    if (!size) return -1;
+    const uint32_t available = write_idx > read_idx ? write_idx - read_idx : QCOM_IRIS_IFACEQ_QUEUE_SIZE - read_idx + write_idx;
+    if (!size || (size & 3) || size > available) return -1;
     uint32_t new_read = read_idx + size;
     int result = (int)size;
     if (size <= QCOM_IRIS_CORE_PKT_SIZE && size <= capacity) {

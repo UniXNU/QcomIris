@@ -149,7 +149,7 @@ struct qcom_iris_session {
 /* iris_vdec_inst_init / iris_venc_inst_init and iris_session_init_caps. num_vpp_pipe: 4 on SM8550. */
 void qcom_iris_session_init(struct qcom_iris_session *, const struct qcom_iris_session_ops *, uint32_t *header_id, uint32_t *packet_id,
                             uint32_t session_id, bool encoder, enum qcom_iris_codec codec, uint32_t num_vpp_pipe);
-/* Optional VPU generation override (default 3; pass 2 for Iris 2 / VPU2 HFI Gen2 firmware). */
+/* Optional VPU generation override (default 3; pass 2 for Iris 2 / VPU2 or 33 for Iris 3.3 / SM8650). */
 void qcom_iris_session_set_vpu_gen(struct qcom_iris_session *, uint32_t vpu_gen);
 /* iris_hfi_gen2_session_open: OPEN, the codec and (decoder) no default header. */
 int qcom_iris_session_open(struct qcom_iris_session *);

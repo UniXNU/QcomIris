@@ -23,7 +23,7 @@ Extracted from `UniXNU-sheng/drivers/QcomIris` and merged with the `zus` AirPlay
 
 ## Platform configuration
 
-The core defaults to VPU3 (SM8550). For Iris 2 (SM8475), call `qcom_iris_core_set_vpu_gen(core, 2)` after `qcom_iris_core_setup()` and before `qcom_iris_core_init()`. Sessions inherit the generation when registered with the core. Standalone sessions can call `qcom_iris_session_set_vpu_gen(session, 2)` between initialization and open.
+The core defaults to VPU3 (SM8550). For Iris 2 (SM8475), call `qcom_iris_core_set_vpu_gen(core, 2)` after `qcom_iris_core_setup()` and before `qcom_iris_core_init()`. For Iris 3.3 (SM8650), call `qcom_iris_core_set_vpu_gen(core, 33)` and map `QCOM_IRIS_VPU33_QUEUE_BYTES` (3 MiB) for the queue buffer. Sessions inherit the generation when registered with the core. Standalone sessions can call `qcom_iris_session_set_vpu_gen(session, 2)` between initialization and open.
 
 The SMMU defaults to non-coherent table walks and write-back, inner-shareable mappings. If the platform needs different attributes, pass `struct qcom_iris_mmu_options` to `qcom_iris_mmu_configure()` after `qcom_iris_mmu_prepare()` and before `qcom_iris_mmu_program()`. All mappings in the domain use the same attributes.
 

@@ -25,7 +25,10 @@
 #define QTBL_INFO (CPU_CS + 0x50)
 #define QTBL_ADDR (CPU_CS + 0x54)
 #define CPU_CS_SCIACMDARG3 (CPU_CS + 0x58)
+#define HFI_DEVICE_REGION_ADDR_IRIS33 (CPU_CS + 0x24)
+#define HFI_DEVICE_REGION_SIZE_IRIS33 (CPU_CS + 0x28)
 #define SFR_ADDR (CPU_CS + 0x5c)
+#define HFI_MMAP_ADDR_IRIS33 (CPU_CS + 0x60)
 #define UC_REGION_ADDR (CPU_CS + 0x64)
 #define UC_REGION_SIZE (CPU_CS + 0x68)
 #define WRAPPER 0xb0000u
@@ -86,6 +89,24 @@ void qcom_iris_vpu_preset(const struct qcom_iris_vpu_io *io)
     wr(io, WRAPPER_INTR_MASK, rd(io, WRAPPER_INTR_MASK) & ~(WRAPPER_INTR_MASK_A2HWD | WRAPPER_INTR_MASK_A2HCPU));
 }
 
+void qcom_iris_vpu33_preset(const struct qcom_iris_vpu_io *io)
+{
+    static const struct {uint32_t offset, value, mask;} presets[] = {
+        {0xb0088u, 0u, 0x11u}, {0x13030u, 0x33332222u, ~0u}, {0x13034u, 0x44444444u, ~0u},
+        {0x13038u, 0x1022u, ~0u}, {0x13040u, 0u, ~0u}, {0x13048u, 0xffffu, ~0u},
+        {0x13430u, 0x33332222u, ~0u}, {0x13434u, 0x44444444u, ~0u}, {0x13438u, 0x1022u, ~0u},
+        {0x13440u, 0u, ~0u}, {0x13448u, 0xffffu, ~0u}, {0xa013cu, 0x99u, ~0u},
+    };
+    for (unsigned i = 0; i < sizeof presets / sizeof presets[0]; ++i) {
+        const uint32_t old = presets[i].mask == ~0u ? 0u : rd(io, presets[i].offset);
+        wr(io, presets[i].offset, (old & ~presets[i].mask) | presets[i].value);
+    }
+    wr(io, 0x1a018u, 1u);
+    wr(io, 0x1a008u, 3u);
+    wr(io, 0x17040u, 1u);
+    wr(io, WRAPPER_INTR_MASK, rd(io, WRAPPER_INTR_MASK) & ~(WRAPPER_INTR_MASK_A2HWD | WRAPPER_INTR_MASK_A2HCPU));
+}
+
 int qcom_iris_vpu_boot(const struct qcom_iris_vpu_io *io, uint32_t queue, uint32_t uc_region_size, uint32_t sfr, uint32_t *status)
 {
     wr(io, UC_REGION_ADDR, queue);
@@ -103,6 +124,31 @@ int qcom_iris_vpu_boot(const struct qcom_iris_vpu_io *io, uint32_t queue, uint32
     }
     if (status) *status = s;
     if (!s) return -2;
+    wr(io, CPU_CS_H2XSOFTINTEN, 1);   /* HOST2XTENSA_INTR_ENABLE */
+    wr(io, CPU_CS_X2RPMH, 0);
+    return 0;
+}
+
+int qcom_iris_vpu33_boot(const struct qcom_iris_vpu_io *io, uint32_t queue, uint32_t uc_region_size, uint32_t sfr, uint32_t *status)
+{
+    wr(io, UC_REGION_ADDR, queue);
+    wr(io, UC_REGION_SIZE, uc_region_size);
+    wr(io, QTBL_ADDR, queue);
+    wr(io, QTBL_INFO, 1);   /* QTBL_ENABLE */
+    wr(io, HFI_MMAP_ADDR_IRIS33, queue + (3u * 1024u * 1024u - 4096u));
+    wr(io, HFI_DEVICE_REGION_ADDR_IRIS33, 0xffade000u);
+    wr(io, HFI_DEVICE_REGION_SIZE_IRIS33, 3u * 4096u);
+    if (sfr) wr(io, SFR_ADDR, sfr + SFR_ARCH_OFFSET);
+    wr(io, CTRL_INIT, 1);
+    uint32_t s = 0;
+    for (unsigned tries = 0; tries < 1000; ++tries) {
+        s = rd(io, CTRL_STATUS);
+        if (s & 14u) {if (status) *status = s; return -1;}
+        if (s & 1u) break;
+        io->delay_us(io->context, 75);
+    }
+    if (status) *status = s;
+    if (!(s & 1u)) return -2;
     wr(io, CPU_CS_H2XSOFTINTEN, 1);   /* HOST2XTENSA_INTR_ENABLE */
     wr(io, CPU_CS_X2RPMH, 0);
     return 0;
@@ -148,11 +194,45 @@ void qcom_iris_vpu3_power_off_hardware(const struct qcom_iris_vpu_io *io, unsign
     wr(io, CPU_CS_AHB_BRIDGE_SYNC_RESET, 0);
 }
 
+void qcom_iris_vpu33_power_off_hardware(const struct qcom_iris_vpu_io *io, unsigned pipes)
+{
+    if (!(rd(io, WRAPPER_CORE_POWER_STATUS) & 2)) return;
+    if (rd(io, WRAPPER_CORE_CLOCK_CONFIG)) wr(io, WRAPPER_CORE_CLOCK_CONFIG, CORE_CLK_RUN);
+    for (unsigned i = 0; i < pipes; ++i)
+        if (!poll(io, VCODEC_SS_IDLE_STATUSN + 4 * i, 0x400000, 0x400000, 2000, 20000)) return;
+    for (unsigned tries = 0; tries < 1000; ++tries) {
+        wr(io, AON_WRAPPER_MVP_NOC_LPI_CONTROL, REQ_POWER_DOWN_PREP);
+        io->delay_us(io->context, 15);
+        const uint32_t st = rd(io, AON_WRAPPER_MVP_NOC_LPI_STATUS);
+        if ((st & 1u) || !(st & 6u)) break;
+        wr(io, AON_WRAPPER_MVP_NOC_LPI_CONTROL, 0);
+        io->delay_us(io->context, 15);
+    }
+    if (!poll(io, AON_WRAPPER_MVP_NOC_LPI_STATUS, 1, 1, 200, 2000)) return;
+    wr(io, AON_WRAPPER_MVP_NOC_LPI_CONTROL, 0);
+    wr(io, CPU_CS_AHB_BRIDGE_SYNC_RESET, CORE_BRIDGE_SW_RESET | CORE_BRIDGE_HW_RESET_DISABLE);
+    wr(io, CPU_CS_AHB_BRIDGE_SYNC_RESET, CORE_BRIDGE_HW_RESET_DISABLE);
+    wr(io, CPU_CS_AHB_BRIDGE_SYNC_RESET, 0);
+}
+
 void qcom_iris_vpu_power_off_controller(const struct qcom_iris_vpu_io *io)
 {
     wr(io, CPU_CS_X2RPMH, MSK_SIGNAL_FROM_TENSILICA | MSK_CORE_POWER_ON);
     wr(io, AON_WRAPPER_MVP_NOC_LPI_CONTROL, REQ_POWER_DOWN_PREP);
     if (!poll(io, AON_WRAPPER_MVP_NOC_LPI_STATUS, 1, 1, 200, 2000)) return;
+    wr(io, WRAPPER_IRIS_CPU_NOC_LPI_CONTROL, REQ_POWER_DOWN_PREP);
+    if (!poll(io, WRAPPER_IRIS_CPU_NOC_LPI_STATUS, 1, 1, 200, 2000)) return;
+    wr(io, WRAPPER_DEBUG_BRIDGE_LPI_CONTROL, 0);
+    if (!poll(io, WRAPPER_DEBUG_BRIDGE_LPI_STATUS, 0xffffffffu, 0, 200, 2000)) return;
+    wr(io, WRAPPER_TZ_CTL_AXI_CLOCK_CONFIG, CTL_AXI_CLK_HALT | CTL_CLK_HALT);
+    wr(io, WRAPPER_TZ_QNS4PDXFIFO_RESET, RESET_HIGH);
+    wr(io, WRAPPER_TZ_QNS4PDXFIFO_RESET, 0);
+    wr(io, WRAPPER_TZ_CTL_AXI_CLOCK_CONFIG, 0);
+}
+
+void qcom_iris_vpu33_power_off_controller(const struct qcom_iris_vpu_io *io)
+{
+    wr(io, CPU_CS_X2RPMH, MSK_SIGNAL_FROM_TENSILICA | MSK_CORE_POWER_ON);
     wr(io, WRAPPER_IRIS_CPU_NOC_LPI_CONTROL, REQ_POWER_DOWN_PREP);
     if (!poll(io, WRAPPER_IRIS_CPU_NOC_LPI_STATUS, 1, 1, 200, 2000)) return;
     wr(io, WRAPPER_DEBUG_BRIDGE_LPI_CONTROL, 0);

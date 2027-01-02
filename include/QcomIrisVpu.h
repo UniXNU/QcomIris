@@ -26,10 +26,15 @@ struct qcom_iris_vpu_io {
 void qcom_iris_vpu2_unhalt(const struct qcom_iris_vpu_io *);
 /* iris_vpu_set_preset_registers and iris_vpu_interrupt_init */
 void qcom_iris_vpu_preset(const struct qcom_iris_vpu_io *);
+/* SM8650 Iris 3.3 preset registers (vpu33) and interrupt mask */
+void qcom_iris_vpu33_preset(const struct qcom_iris_vpu_io *);
 /* iris_vpu_boot_firmware with iris_vpu_setup_ucregion_memory_map: 0, -1 for an invalid UC region (CTRL_STATUS error 4), -2 when the
  * firmware never reports. status: the last CTRL_STATUS read. */
 int qcom_iris_vpu_boot(const struct qcom_iris_vpu_io *, uint32_t queue_device_addr, uint32_t uc_region_size, uint32_t sfr_device_addr,
                        uint32_t *status);
+/* SM8650 Iris 3.3 boot firmware with VPU33 HFI MMAP / device-region registers */
+int qcom_iris_vpu33_boot(const struct qcom_iris_vpu_io *, uint32_t queue_device_addr, uint32_t uc_region_size, uint32_t sfr_device_addr,
+                         uint32_t *status);
 /* iris_vpu_raise_interrupt */
 void qcom_iris_vpu_raise(const struct qcom_iris_vpu_io *);
 /* iris_vpu_clear_interrupt: the wrapper status (only bits of interest kept) and the doorbell cleared. */
@@ -43,8 +48,12 @@ enum qcom_iris_pc qcom_iris_vpu_pc_state(const struct qcom_iris_vpu_io *);
 bool qcom_iris_vpu_pc_wait(const struct qcom_iris_vpu_io *);
 /* iris_vpu3_power_off_hardware's register part; the caller then turns the core clock and MVS0 off (iris_vpu_power_off_hw). */
 void qcom_iris_vpu3_power_off_hardware(const struct qcom_iris_vpu_io *, unsigned num_vpp_pipe);
+/* SM8650 Iris 3.3 hardware power-off register sequence (AON MVP NoC LPI retry + AHB bridge sync reset). */
+void qcom_iris_vpu33_power_off_hardware(const struct qcom_iris_vpu_io *, unsigned num_vpp_pipe);
 /* iris_vpu_power_off_controller's register part; the caller then turns the controller clocks and MVS0C off. */
 void qcom_iris_vpu_power_off_controller(const struct qcom_iris_vpu_io *);
+/* SM8650 Iris 3.3 controller power-off register sequence. */
+void qcom_iris_vpu33_power_off_controller(const struct qcom_iris_vpu_io *);
 #ifdef __cplusplus
 }
 #endif

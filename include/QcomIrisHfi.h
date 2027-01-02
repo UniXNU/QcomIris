@@ -61,7 +61,10 @@ struct qcom_iris_queue_table {
 };
 /* Bytes of the queue memory (the table and the three queues), 4 KiB aligned; and of the UC region the firmware is told. */
 #define QCOM_IRIS_QUEUE_BYTES ((sizeof(struct qcom_iris_queue_table) + (size_t)QCOM_IRIS_IFACEQ_QUEUE_SIZE * QcomIrisNumQ + 4095) & ~(size_t)4095)
+/* SM8650 Iris 3.3 requires a 3 MiB UC region whose trailing 4 KiB page carries the HFI MMAP table. */
+#define QCOM_IRIS_VPU33_QUEUE_BYTES (3u * 1024u * 1024u)
 uint32_t qcom_iris_uc_region_size(void);
+uint32_t qcom_iris_vpu33_uc_region_size(void);
 
 struct qcom_iris_queues {
     volatile uint8_t *base;          /* CPU mapping of the queue memory (QCOM_IRIS_QUEUE_BYTES), write-combined or uncached */
@@ -69,6 +72,8 @@ struct qcom_iris_queues {
 };
 /* iris_hfi_queues_init: the table and the three queue headers. sfr: the CPU mapping of the SFR buffer, whose first word is its size. */
 void qcom_iris_queues_init(const struct qcom_iris_queues *, volatile uint32_t *sfr);
+/* Initializes queues plus the SM8650 Iris 3.3 HFI MMAP table at offset 3 MiB - 4 KiB (caller must map QCOM_IRIS_VPU33_QUEUE_BYTES). */
+void qcom_iris_queues_init_vpu33(const struct qcom_iris_queues *, volatile uint32_t *sfr);
 /* iris_hfi_queue_write on the command queue: 0, or -1 without room for the packet. The caller raises the interrupt after. */
 int qcom_iris_queue_write(const struct qcom_iris_queues *, const void *packet, uint32_t size);
 /* iris_hfi_queue_read on the message (q = QcomIrisMsgQ) or debug queue: the packet's size in bytes, 0 when empty, -1 for a packet

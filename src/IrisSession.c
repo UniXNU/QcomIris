@@ -387,7 +387,7 @@ void qcom_iris_session_init(struct qcom_iris_session *s, const struct qcom_iris_
 
 void qcom_iris_session_set_vpu_gen(struct qcom_iris_session *s, uint32_t vpu_gen)
 {
-    if (s->state == QcomIrisDeinit && (vpu_gen == 2 || vpu_gen == 3)) s->vpu_gen = vpu_gen;
+    if (s->state == QcomIrisDeinit && (vpu_gen == 2 || vpu_gen == 3 || vpu_gen == 33)) s->vpu_gen = (uint8_t)vpu_gen;
 }
 
 /* ---- internal buffers (iris_buffer.c) ---- */

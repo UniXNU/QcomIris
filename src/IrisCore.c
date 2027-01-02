@@ -27,7 +27,7 @@ void qcom_iris_core_setup(struct qcom_iris_core *c, const struct qcom_iris_core_
 
 void qcom_iris_core_set_vpu_gen(struct qcom_iris_core *c, unsigned vpu_gen)
 {
-    if (c->state == QcomIrisCoreDeinit && (vpu_gen == 2 || vpu_gen == 3)) c->vpu_gen = vpu_gen;
+    if (c->state == QcomIrisCoreDeinit && (vpu_gen == 2 || vpu_gen == 3 || vpu_gen == 33)) c->vpu_gen = (uint8_t)vpu_gen;
 }
 
 /* iris_vpu_power_on: the clock rate is fixed by the platform (one level, never lowered) */
@@ -37,25 +37,29 @@ static int power_on(struct qcom_iris_core *c)
     if (ret) return ret;
     ret = c->ops->power_on_hardware(c->ops->context);
     if (ret) {
-        qcom_iris_vpu_power_off_controller(&c->vpu);
+        if (c->vpu_gen == 33) qcom_iris_vpu33_power_off_controller(&c->vpu);
+        else qcom_iris_vpu_power_off_controller(&c->vpu);
         c->ops->power_off_controller(c->ops->context);
         return ret;
     }
     if (c->vpu_gen == 2) qcom_iris_vpu2_unhalt(&c->vpu);
-    qcom_iris_vpu_preset(&c->vpu);
+    if (c->vpu_gen == 33) qcom_iris_vpu33_preset(&c->vpu);
+    else qcom_iris_vpu_preset(&c->vpu);
     c->intr_status = 0;
     c->powered = true;
     c->ops->enable_irq(c->ops->context);
     return 0;
 }
 
-/* Only VPU3 needs the per-pipe idle and NoC reset sequence before clock gating. */
+/* VPU3/VPU33 need the per-pipe idle and NoC reset/LPI sequence before clock gating. */
 static void power_off(struct qcom_iris_core *c)
 {
     if (!c->powered) return;
-    if (c->vpu_gen != 2) qcom_iris_vpu3_power_off_hardware(&c->vpu, c->num_vpp_pipe);
+    if (c->vpu_gen == 33) qcom_iris_vpu33_power_off_hardware(&c->vpu, c->num_vpp_pipe);
+    else if (c->vpu_gen != 2) qcom_iris_vpu3_power_off_hardware(&c->vpu, c->num_vpp_pipe);
     c->ops->power_off_hardware(c->ops->context);
-    qcom_iris_vpu_power_off_controller(&c->vpu);
+    if (c->vpu_gen == 33) qcom_iris_vpu33_power_off_controller(&c->vpu);
+    else qcom_iris_vpu_power_off_controller(&c->vpu);
     c->ops->power_off_controller(c->ops->context);
     c->powered = false;
     if (!qcom_iris_vpu_watchdog(c->intr_status)) c->ops->disable_irq(c->ops->context);
@@ -72,7 +76,9 @@ static int write_locked(struct qcom_iris_core *c, const void *message, uint32_t 
 static int boot(struct qcom_iris_core *c)
 {
     uint32_t status = 0;
-    const int ret = qcom_iris_vpu_boot(&c->vpu, c->queues.device_addr, qcom_iris_uc_region_size(), c->sfr_device_addr, &status);
+    const int ret = c->vpu_gen == 33
+        ? qcom_iris_vpu33_boot(&c->vpu, c->queues.device_addr, qcom_iris_vpu33_uc_region_size(), c->sfr_device_addr, &status)
+        : qcom_iris_vpu_boot(&c->vpu, c->queues.device_addr, qcom_iris_uc_region_size(), c->sfr_device_addr, &status);
     if (ret) {note(c, ret == -1 ? "iris: firmware rejected the UC region" : "iris: firmware did not boot"); return -ETIMEDOUT;}
     return c->ops->set_hwmode(c->ops->context);
 }
@@ -82,7 +88,8 @@ int qcom_iris_core_init(struct qcom_iris_core *c)
     if (c->state == QcomIrisCoreInit) return 0;
     if (c->state == QcomIrisCoreError) return -EINVAL;
     c->state = QcomIrisCoreInit;
-    qcom_iris_queues_init(&c->queues, c->sfr);
+    if (c->vpu_gen == 33) qcom_iris_queues_init_vpu33(&c->queues, c->sfr);
+    else qcom_iris_queues_init(&c->queues, c->sfr);
     int ret = power_on(c);
     if (ret) goto error;
     ret = c->ops->load_firmware(c->ops->context);
