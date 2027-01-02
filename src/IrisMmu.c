@@ -44,7 +44,7 @@ int qcom_iris_mmu_prepare(struct qcom_iris_mmu *m, const struct qcom_iris_mmu_me
     uint64_t root = 0;
     volatile uint64_t *mapping = NULL;
     if (pages->allocate(pages->cookie, &root, &mapping)) return -ENOMEM;
-    m->arena = (ArmSmmu4KLiveArena){{32, output_bits, root, QCOM_IRIS_IOVA_END / 4096}, 0, QCOM_IRIS_IOVA_END, 0, pages, NULL, 0};
+    m->arena = (ArmSmmu4KLiveArena){{32, output_bits, root, 0xffb00000ULL / 4096}, 0, 0xffb00000ULL, 0, pages, NULL, 0};
     ArmSmmu4KStatus s = ArmSmmu4KLivePrepare(&m->arena, &m->state);
     ArmSmmu4KLiveResult audit;
     if (s == ArmSmmu4KSuccess) s = ArmSmmu4KLiveAudit(&m->arena, &m->state, NULL, 0, &audit);
@@ -150,6 +150,29 @@ int qcom_iris_mmu_map(struct qcom_iris_mmu *m, const struct qcom_iris_segment *s
     memcpy(m->ranges + at_index, m->changes, n * sizeof *m->ranges);
     m->count += n;
     *iova = base;
+    return 0;
+}
+
+int qcom_iris_mmu_map_fixed(struct qcom_iris_mmu *m, uint32_t iova, uint64_t physical, uint64_t bytes,
+                            unsigned writeback, unsigned shareability)
+{
+    if (!m->programmed || m->poisoned) return -EIO;
+    if (!bytes || ((iova | physical | bytes) & 4095) || iova < QCOM_IRIS_IOVA_END || (uint64_t)iova + bytes > 0xffb00000ULL)
+        return -EINVAL;
+    if (!reserve(m, &m->changes, &m->change_capacity, 0, 1) || !reserve(m, &m->ranges, &m->capacity, m->count, m->count + 1))
+        return -ENOMEM;
+    m->changes[0] = (ArmSmmu4KRange){iova, physical, bytes, ArmSmmu4KRead | ArmSmmu4KWrite, writeback ? 1u : 0u,
+                                     shareability == 2u ? 2u : 3u};
+    const ArmSmmu4KStatus s = update(m, 1, 1);
+    m->last_status = s;
+    if (s != ArmSmmu4KSuccess) {
+        if (m->state.poisoned) m->poisoned = true;
+        return status_errno(s);
+    }
+    const size_t at_index = lower_bound(m, iova);
+    memmove(m->ranges + at_index + 1, m->ranges + at_index, (m->count - at_index) * sizeof *m->ranges);
+    m->ranges[at_index] = m->changes[0];
+    m->count += 1;
     return 0;
 }
 

@@ -32,7 +32,7 @@ enum qcom_iris_cap {
     QcomIrisCapLayer1BitrateH264, QcomIrisCapLayer2BitrateH264, QcomIrisCapLayer3BitrateH264, QcomIrisCapLayer4BitrateH264,
     QcomIrisCapLayer5BitrateH264, QcomIrisCapLayer0BitrateHevc, QcomIrisCapLayer1BitrateHevc, QcomIrisCapLayer2BitrateHevc,
     QcomIrisCapLayer3BitrateHevc, QcomIrisCapLayer4BitrateHevc, QcomIrisCapLayer5BitrateHevc, QcomIrisCapRequestSyncFrame,
-    QcomIrisCapTimeDeltaBasedRc, QcomIrisCapOutputOrder, QcomIrisCapMax,
+    QcomIrisCapTimeDeltaBasedRc, QcomIrisCapQualityMode, QcomIrisCapOutputOrder, QcomIrisCapMax,
 };
 /* enum platform_inst_fw_cap_flags */
 enum {
@@ -63,7 +63,7 @@ struct qcom_iris_frame {
     uint64_t timestamp;
     uint32_t hfi_flags;              /* HFI_BUF_FW_FLAG_* */
     uint32_t picture_type;           /* HFI_GEN2_PICTURE_* (0 when the firmware sent none) */
-    bool error, last, keyframe, noshow;
+    bool error, last, keyframe, noshow, readonly;
 };
 /* What a settings change says about the stream (iris_hfi_gen2_read_input_subcr_params). */
 struct qcom_iris_stream_info {
@@ -127,7 +127,14 @@ struct qcom_iris_session {
     uint32_t src_width, src_height, dst_width, dst_height;
     uint32_t crop_left, crop_top, crop_width, crop_height;
     uint32_t enc_raw_width, enc_raw_height, enc_stride, enc_scanline;
-    uint32_t frame_rate, operating_rate;
+    uint32_t frame_rate, operating_rate, enc_fps_q16;
+    bool enc_ten_bit, enc_ubwc;
+    bool dec_ubwc, dec_opb_committed, dec_opb_split;
+    uint32_t dec_linear_stride_px, dec_linear_scanline;
+    uint32_t priority;               /* HFI_PROP_SESSION_PRIORITY: 0 = RT/highest (default), 1 = non-RT */
+    bool priority_set;
+    uint64_t ro_addrs[32];           /* Combined Mode firmware-held READONLY output device addresses */
+    uint8_t ro_flags[32];            /* bit 0: held by FW (requeue w/ HOST_FLAG_READONLY); bit 1: absent from DPB_LIST */
     uint32_t color_primaries, transfer, matrix, full_range;   /* HFI values; 0 reserved: none given */
     bool color_described;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
@@ -158,6 +165,9 @@ int qcom_iris_session_close(struct qcom_iris_session *);
 
 /* Decoder: the coded size from the stream's format description (iris_vdec_s_fmt on the OUTPUT queue). */
 int qcom_iris_decoder_set_format(struct qcom_iris_session *, uint32_t coded_width, uint32_t coded_height);
+/* Decoder: select capture format (UBWC Combined Mode vs linear Split Mode with optional custom byte stride & scanline). */
+int qcom_iris_decoder_set_capture_format(struct qcom_iris_session *, bool ubwc, uint32_t linear_stride_bytes,
+                                         uint32_t linear_scanline);
 /* iris_vdec_streamon_input */
 int qcom_iris_decoder_start_input(struct qcom_iris_session *);
 /* iris_vdec_streamon_output: after the first settings change (or a resolution change), with the client's output size. */
@@ -166,9 +176,19 @@ int qcom_iris_decoder_start_output(struct qcom_iris_session *, uint32_t output_w
 int qcom_iris_decoder_drain(struct qcom_iris_session *);
 int qcom_iris_decoder_resume(struct qcom_iris_session *);
 
-/* Encoder: the raw input format (NV12, stride and scanlines of the surface), the coded size and frame rate. */
+/* Encoder: the raw input format (NV12/P010/UBWC, stride and scanlines of the surface), the coded size and frame rate. */
 int qcom_iris_encoder_set_format(struct qcom_iris_session *, uint32_t width, uint32_t height, uint32_t stride, uint32_t scanline,
                                  uint32_t frame_rate);
+int qcom_iris_encoder_set_bit_depth(struct qcom_iris_session *, bool ten_bit);
+int qcom_iris_encoder_set_ubwc(struct qcom_iris_session *, bool ubwc);
+int qcom_iris_encoder_set_fps_q16(struct qcom_iris_session *, uint32_t fps_q16);
+void qcom_iris_encoder_set_color(struct qcom_iris_session *, uint32_t primaries, uint32_t transfer, uint32_t matrix, bool full_range);
+/* Session priority (0 = highest/RT, 1 = non-RT). */
+int qcom_iris_session_set_priority(struct qcom_iris_session *, uint32_t priority);
+/* Combined Mode: true if firmware still holds a read-only DPB reference on device_addr. */
+bool qcom_iris_session_addr_readonly(const struct qcom_iris_session *, uint64_t device_addr);
+/* Combined Mode: request firmware to release a read-only reference while output is streaming. */
+int qcom_iris_session_release_readonly(struct qcom_iris_session *, uint32_t index, uint64_t device_addr, uint32_t size);
 #ifdef QCOM_IRIS_ENABLE_ENCODER
 /* Encoder: signal explicit full-range (true, '420f') or limited-range (false, '420v') via HFI_PROP_SIGNAL_COLOR_INFO before input start. */
 int qcom_iris_encoder_set_color_range(struct qcom_iris_session *, bool full_range);

@@ -7,6 +7,8 @@
 #include <IOKit/IOMemoryDescriptor.h>
 extern "C" {
 #include "QcomIrisCore.h"
+/* Optional platform hook (weak-imported by IrisCore.c): true when VPU LLCC subcaches (e.g. SM8650 VIDSC0 + VIDVSP) are active. */
+bool QcomIrisDeviceLlccEnabled(void);
 }
 struct QcomIrisBuffer {
     IOMemoryDescriptor *memory;    /* retained and prepared while mapped */
@@ -17,6 +19,8 @@ struct QcomIrisBuffer {
 };
 /* True once the platform is set up (the SMMU domain, the queues, the interrupt and the threads). */
 bool QcomIrisDeviceReady(void);
+/* Optional platform hook (weak-imported by IrisMedia.cpp): true when the VPU SMMU domain is hardware IO-coherent. */
+bool QcomIrisDeviceCoherent(void);
 IOLock *QcomIrisDeviceLock(void);
 struct qcom_iris_core *QcomIrisDeviceCore(void);
 /* Wired memory, zeroed, mapped for the VPU and the kernel. */

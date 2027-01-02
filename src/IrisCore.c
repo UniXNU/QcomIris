@@ -4,6 +4,7 @@
 #include <string.h>
 #ifdef KERNEL
 #include <sys/errno.h>
+extern bool QcomIrisDeviceLlccEnabled(void) __attribute__((weak_import));
 #else
 #include <errno.h>
 #endif
@@ -83,6 +84,18 @@ static int boot(struct qcom_iris_core *c)
     return c->ops->set_hwmode(c->ops->context);
 }
 
+static int send_subcaches(struct qcom_iris_core *c)
+{
+#ifdef KERNEL
+    if (QcomIrisDeviceLlccEnabled && QcomIrisDeviceLlccEnabled()) {
+        const uint32_t n = qcom_iris_system_subcaches(c->command, sizeof c->command, &c->header_id, &c->packet_id);
+        return n ? write_locked(c, c->command, n) : -EINVAL;
+    }
+#endif
+    (void)c;
+    return 0;
+}
+
 int qcom_iris_core_init(struct qcom_iris_core *c)
 {
     if (c->state == QcomIrisCoreInit) return 0;
@@ -106,6 +119,7 @@ int qcom_iris_core_init(struct qcom_iris_core *c)
         n = qcom_iris_system_debug(c->command, sizeof c->command, &c->header_id, &c->packet_id, c->debug_level);
         ret = n ? write_locked(c, c->command, n) : -EINVAL;
     }
+    if (!ret) ret = send_subcaches(c);
     if (!ret) {
         n = qcom_iris_system_interframe_powercollapse(c->command, sizeof c->command, &c->header_id, &c->packet_id);
         ret = n ? write_locked(c, c->command, n) : -EINVAL;
@@ -170,6 +184,7 @@ static int resume(struct qcom_iris_core *c)
     if (ret) return -EBUSY;
     if (c->ops->set_remote_state(c->ops->context, true)) goto off;
     if (boot(c)) goto hw;
+    /* VPU33 retains HFI_BUFFER_SUBCACHE across power collapse; re-sending on resume triggers 0x5000003. */
     const uint32_t n = qcom_iris_system_interframe_powercollapse(c->command, sizeof c->command, &c->header_id, &c->packet_id);
     if (!n || write_locked(c, c->command, n)) goto hw;
     c->last_busy_ms = c->ops->now_ms(c->ops->context);
